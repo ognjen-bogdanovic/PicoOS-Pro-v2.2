@@ -1,0 +1,9 @@
+{
+  "frames": 284,
+  "width": 320,
+  "height": 240,
+  "frame_bytes": 115200,
+  "crc32_file": "tests/media/format18-video-crc32.bin",
+  "raw_sha256": "30a57e3bf92138c594ed92f4838744e6a43d9ae95a78625c3edcfee71a5d396c",
+  "crc32_sha256": "8783c81bc1246fb8c8f074942cb1d47c670d3f5f11fa7dac81d01452c41d6a2d"
+}

@@ -1,0 +1,34 @@
+TinyTown Deluxe for PicoOS Pro 2.2
+=================================
+
+TinyTown Deluxe is installed from TinyTownDeluxe.pki by the graphical
+PKI installer. The standalone program inside the package is TinyTown.pico.
+
+Controls
+--------
+1-8      Choose common buildings
+R        Road
+T        Tree
+B        Bin
+N        Lamp
+C        Cafe
+F        Fountain
+G        Playground
+V        Flowers
+Arrows   Move the selection
+Enter    Build
+S        Save the town
+L        Load the town
+I        Toggle information
+M        Toggle the menu
+Q / Esc  Quit
+
+Saving
+------
+S and L use the PicoOS filesystem. This build commits new and changed files
+to the verified USB persistence area. A save is not reported as persistent
+when that storage or its read-back verification is unavailable.
+
+The original TinyTown application binary was supplied by the user. This
+package does not preinstall it: installation happens only after Next in the
+English graphical installer and finishes at 100% after USB verification.
