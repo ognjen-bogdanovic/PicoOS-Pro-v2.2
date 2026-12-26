@@ -1,0 +1,4 @@
+/* Test-only: write 21 optional shortcuts on an isolated virtual USB disk. */
+#include "picoapp.h"
+static const char *const names[]={"slides","recipes","sheet","calendar","music","photos","clock","translate","cards","weather","flight","pinball","rider","deepsea","farm","delivery","tower","bowling","dungeon","builder","mines"};
+int app_main(int argc,char**argv){(void)argc;(void)argv;u32 n=5;const char *p="dummy";int ok=1;char f[32];for(int i=0;i<21&&ok;i++){int j=0;while(names[i][j]){f[j]=names[i][j];j++;}f[j]=0;const char*s=".pico";for(int k=0;k<6;k++)f[j+k]=s[k];if(api->fs_write(f,p,n)!=(int)n){ok=0;break;}s=".icon";for(int k=0;k<6;k++)f[j+k]=s[k];if(api->fs_write(f,"PKI1",4)!=4){ok=0;break;}}api->gfx_mode(1);api->fill_rect(0,0,600,350,38);api->text(30,40,ok?"PASS: wrote 21 virtual test shortcuts":"FAIL: writing virtual shortcuts",ok?35:204,-1);while(1){int k=api->poll();if(k==27||k==KEY_F4)break;api->sleep(20);}return 0;}

@@ -1,0 +1,3 @@
+#include "picoapp.h"
+static void name(char*s,int i){s[0]='f';s[1]='s';s[2]='0'+i/10;s[3]='0'+i%10;s[4]='.';s[5]='t';s[6]='x';s[7]='t';s[8]=0;}
+int app_main(int argc,char**argv){(void)argc;(void)argv;char n[10],b[8];name(n,0);int have=api->fs_read(n,b,8);int ok=1;for(int i=0;i<50;i++){name(n,i);if(have<0){if(api->fs_write(n,"hello",5)!=5)ok=0;}else{if(api->fs_read(n,b,8)!=5||b[0]!='h'||b[4]!='o')ok=0;}}api->gfx_mode(1);api->fill_rect(0,0,640,400,38);api->text(32,40,have<0?"FS50 write test":"FS50 reboot verification",35,-1);api->text(32,80,ok?"PASS all 50 files":"FAILED",ok?35:204,-1);while(1){int k=api->poll();if(k==27||k==KEY_F4)break;api->sleep(20);}api->gfx_mode(0);return 0;}
