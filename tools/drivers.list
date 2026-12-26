@@ -1,0 +1,9 @@
+# file|google drive id|description shown in the Store
+net_virtio.pdrv|1nNHUZ_2U6ci3DBBmGORY0iD-wm96JGrJ|Network for PicoOS in QEMU, KVM, Proxmox and VirtualBox (virtio). Second network card next to the built-in Intel/Realtek drivers.
+audio_es1370.pdrv|1QTYw-QAkIBdCbFwzpoSSIVHv4O_5faKE|Sound for Ensoniq AudioPCI / Creative ES1370 cards and VMware/QEMU. 44.1 kHz stereo output.
+disk_ahci.pdrv|1tkTkTutKDq74XYfzZOKhZw4JoR1DU5yn|Shows the SATA hard disks and SSDs inside your PC. Read-only, so your Windows files are always safe.
+disk_nvme.pdrv|17oXgfM0agXVr6PwRtFEaOWLePKNscSs9|Shows the M.2 NVMe SSD inside your PC or laptop. Read-only, so your Windows files are always safe.
+cpu_intel.pdrv|14qL3r_LdiXmunaFgOp5BqnCtS4XO06ma|Live processor power in watts for Intel Core 2nd generation and newer, shown in This PC and the cpu command.
+cpu_amd.pdrv|1HII6I7f8kiDgTDGWEysl1Qf4DmqwSpHn|Temperature and power for AMD Ryzen, Threadripper, EPYC, FX, Phenom and APUs.
+# pointer rows: @id|name|cat|match  then  |store app name|description
+@gpu-nvidia|NVIDIA GeForce graphics|gpu|10de:*|NVHost|NVIDIA GTX/RTX: install NVHost from the Store (Apps) to run the NVIDIA installer and driver.
