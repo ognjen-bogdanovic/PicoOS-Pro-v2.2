@@ -1,0 +1,4 @@
+ba08f71734f5b050d0cb86fe1567e033a0c8d1db86f336f93ce0d6441e94af84  PicoOS-Pro-2.2.img
+08141dca0fb7388baff54293b69fa7a143c18aa0f3be702fb4da0f2a99c0b8a4  PicoOS-Pro-2.2-Quake-USB.img
+5ef8d9162375da90aed7e77c3e8e4774f6e188af9e51034af2f51bc9c8a05f1a  PicoOS-Pro-2.2.iso
+7a98ff57fd918bdaeff38ab667c9af71cbfa940bf52a75fa1bcda828fa6d50a8  kernel.bin

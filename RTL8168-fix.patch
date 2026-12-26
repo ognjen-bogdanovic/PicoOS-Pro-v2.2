@@ -1,0 +1,3852 @@
+--- a/apps/browser.c
++++ b/apps/browser.c
+@@ -6,9 +6,10 @@
+  * flickers, and it runs fine while the rest of the desktop keeps working.
+  *
+  * What it reads: HTML (headings, paragraphs, lists, links, bold, code,
+- * preformatted text, simple tables, image alt text). What it does not do:
+- * pictures, CSS, JavaScript, forms. Pages that need those show their
+- * plain content, which is often enough to read the news or Wikipedia.
++ * preformatted text, simple tables, image alt text), a bounded subset of
++ * CSS (tag/class/id colour, background, size and alignment) and GET forms.
++ * Pictures, external stylesheets and JavaScript are still outside its scope.
++ * Back/Forward uses a four-page memory cache instead of refetching.
+  *
+  * https works, but the kernel does not check certificates: the padlock is
+  * amber on purpose ("encrypted, identity not verified").
+@@ -118,6 +119,9 @@
+ #define POOL_MAX (160 * 1024)
+ #define PAGE_MAX (300 * 1024)
+ #define MAXLINK  600
++#define URLMAX   300
++#define CACHE_N  4
++#define CACHE_CAP (128 * 1024)
+ 
+ #define F_BOLD   1
+ #define F_LINK   2
+@@ -127,8 +131,20 @@
+ #define F_BULLET 32
+ #define F_MUTED  64
+ #define F_ITAL   128
+-
+-typedef struct { int y; short x, w; u8 scale, flags, len; u16 link; int off; } item_t;
++#define F_COLOR  256
++#define F_BGCOL  512
++#define F_BOX    1024
++#define F_INPUT  2048
++#define F_BUTTON 4096
++#define F_BORDER 8192
++
++typedef struct {
++    int y;
++    short x, w, h;
++    u8 scale, len, fg, bg;
++    u16 flags, link;
++    int off;
++} item_t;
+ 
+ static item_t *items;
+ static int nitems;
+@@ -140,11 +156,26 @@
+ static char *page;
+ static char title[100];
+ 
++#define MAXFORM 16
++#define MAXCTRL 64
++typedef struct { char action[URLMAX]; u8 method_get; } form_t;
++typedef struct {
++    char name[48], value[96], label[48];
++    u8 form, type;                 /* 0 text, 1 hidden, 2 submit */
++} ctrl_t;
++static form_t forms[MAXFORM];
++static ctrl_t ctrls[MAXCTRL];
++static int nforms, nctrls;
++
+ /* layout state */
+ static struct {
+     int x, y, left, right, lineh, pend;
+     int scale, bold_n, code_n, ital_n, head, pre, indent, link, in_title, skip_space;
+     int pending_space, base_left;
++    int fg, bg, border, align, hidden;
++    u16 css_flags;
++    int form, in_button;
++    char button_label[48];
+     int list_depth, list_num[8];
+     char word[130];
+     int wn;
+@@ -158,21 +189,46 @@
+     if (L.ital_n) f |= F_ITAL;
+     if (L.link) f |= F_LINK;
+     if (L.head) f |= F_HEAD;
++    f |= L.css_flags & (F_COLOR | F_BGCOL);
+     return f;
+ }
+ 
+ static void add_item(int x, int y, int w, int scale, int flags, int link, const char *s, int n)
+ {
+-    if (nitems >= MAXITEM || pool_n + n + 1 > POOL_MAX) return;
++    if (L.hidden || nitems >= MAXITEM || pool_n + n + 1 > POOL_MAX) return;
+     item_t *it = &items[nitems++];
+-    it->x = (short)x; it->y = y; it->w = (short)w; it->scale = (u8)scale;
+-    it->flags = (u8)flags; it->len = (u8)n; it->link = (u16)link; it->off = pool_n;
++    it->x = (short)x; it->y = y; it->w = (short)w; it->h = (short)(16 * scale); it->scale = (u8)scale;
++    it->flags = (u16)flags; it->len = (u8)n; it->link = (u16)link; it->off = pool_n;
++    it->fg = (u8)L.fg; it->bg = (u8)L.bg;
+     for (int i = 0; i < n; i++) pool[pool_n++] = s[i];
+     pool[pool_n++] = 0;
+ }
+ 
++static void add_box(int x, int y, int w, int h, int fg, int bg, u16 flags)
++{
++    if (L.hidden || nitems >= MAXITEM || h <= 0 || w <= 0) return;
++    item_t *it = &items[nitems++];
++    it->x = (short)x; it->y = y; it->w = (short)w; it->h = (short)h;
++    it->scale = 1; it->len = 0; it->link = 0; it->off = 0;
++    it->fg = (u8)fg; it->bg = (u8)bg; it->flags = F_BOX | flags;
++}
++
+ static void end_line(void)
+ {
++    if (L.lineh && L.align) {
++        int lo = L.right, hi = L.left;
++        for (int i = 0; i < nitems; i++) {
++            item_t *it = &items[i];
++            if (it->y != L.y || (it->flags & F_BOX)) continue;
++            if (it->x < lo) lo = it->x;
++            if (it->x + it->w > hi) hi = it->x + it->w;
++        }
++        if (hi > lo) {
++            int delta = L.align == 2 ? L.right - hi : L.left + ((L.right - L.left) - (hi - lo)) / 2 - lo;
++            for (int i = 0; i < nitems; i++)
++                if (items[i].y == L.y && !(items[i].flags & F_BOX)) items[i].x = (short)(items[i].x + delta);
++        }
++    }
+     if (L.lineh) { L.y += L.lineh; L.lineh = 0; }
+     L.x = L.left;
+ }
+@@ -219,6 +275,15 @@
+ static void put_ch(int c)
+ {
+     if (L.in_title) { int l = s_len(title); if (l < (int)sizeof title - 1 && !(c == ' ' && !l)) { title[l] = (char)c; title[l + 1] = 0; } return; }
++    if (L.in_button) {
++        int l = s_len(L.button_label);
++        if (c == '\n' || c == '\r' || c == '\t') c = ' ';
++        if (l < (int)sizeof L.button_label - 1 && !(c == ' ' && (!l || L.button_label[l - 1] == ' '))) {
++            L.button_label[l] = (char)c; L.button_label[l + 1] = 0;
++        }
++        return;
++    }
++    if (L.hidden) return;
+     if (L.pre) {
+         if (c == '\n') { flush_word(); if (!L.lineh) start_line_if_needed(16 * L.scale + 4); end_line(); return; }
+         if (c == '\r') return;
+@@ -456,9 +521,69 @@
+ 
+ static int name_is(const char *n, int nl, const char *w) { return nl == s_len(w) && s_ncmp(n, w, nl) == 0; }
+ 
++static int ctrl_add(int type, const char *name, int name_len, const char *value, int value_len, const char *label)
++{
++    if (!L.form || nctrls >= MAXCTRL) return 0;
++    int id = ++nctrls;
++    ctrl_t *c = &ctrls[id - 1];
++    c->form = (u8)L.form; c->type = (u8)type;
++    c->name[0] = c->value[0] = c->label[0] = 0;
++    if (name) for (int i = 0; i < name_len && i < (int)sizeof c->name - 1; i++) { c->name[i] = name[i]; c->name[i + 1] = 0; }
++    if (value) for (int i = 0; i < value_len && i < (int)sizeof c->value - 1; i++) { c->value[i] = value[i]; c->value[i + 1] = 0; }
++    s_cpy(c->label, label, sizeof c->label);
++    return id;
++}
++
++static void ctrl_item(int id)
++{
++    if (!id || L.hidden) return;
++    ctrl_t *c = &ctrls[id - 1];
++    if (c->type == 1) return;
++    int is_button = c->type == 2;
++    int w = is_button ? s_len(c->label) * 8 + 24 : 240;
++    if (!is_button && w > L.right - L.left) w = L.right - L.left;
++    if (L.lineh && L.x > L.left && L.x + w > L.right) end_line();
++    start_line_if_needed(32);
++    if (L.pending_space && L.x > L.left) L.x += 8;
++    int before = nitems;
++    add_item(L.x, L.y, w, 1, (is_button ? F_BUTTON | F_BOLD : F_INPUT) | (L.css_flags & (F_COLOR | F_BGCOL)), id,
++             is_button ? c->label : "", is_button ? s_len(c->label) : 0);
++    if (nitems > before) items[before].h = 28;
++    L.x += w + 8;
++    L.pending_space = 0;
++}
++
+ static void do_tag(const char *n, int nl, int closing, const char *attrs, const char *end)
+ {
+     (void)restyle;
++    if (name_is(n, nl, "form")) {
++        flush_word(); block(4);
++        if (closing) { L.form = 0; return; }
++        L.form = 0;
++        if (nforms >= MAXFORM) return;
++        int id = ++nforms;
++        L.form = id;
++        forms[id - 1].action[0] = 0;
++        forms[id - 1].method_get = 1;
++        int vl;
++        const char *a = find_attr(attrs, end, "action", &vl);
++        if (a) for (int i = 0; i < vl && i < URLMAX - 1; i++) { forms[id - 1].action[i] = a[i]; forms[id - 1].action[i + 1] = 0; }
++        const char *m = find_attr(attrs, end, "method", &vl);
++        if (m && vl == 4 && s_ncmp(m, "post", 4) == 0) forms[id - 1].method_get = 0;
++        return;
++    }
++    if (name_is(n, nl, "button")) {
++        flush_word();
++        if (!closing) { L.in_button = 1; L.button_label[0] = 0; }
++        else {
++            L.in_button = 0;
++            int l = s_len(L.button_label);
++            while (l > 0 && L.button_label[l - 1] == ' ') L.button_label[--l] = 0;
++            int id = ctrl_add(2, NULL, 0, NULL, 0, L.button_label[0] ? L.button_label : "Submit");
++            ctrl_item(id);
++        }
++        return;
++    }
+     if (nl == 2 && n[0] == 'h' && n[1] >= '1' && n[1] <= '6') {
+         int lv = n[1] - '0';
+         if (!closing) {
+@@ -539,6 +664,24 @@
+         } else L.link = 0;
+         return;
+     }
++    if (name_is(n, nl, "input")) {
++        if (closing) return;
++        flush_word();
++        int tl = 0, nl2 = 0, vl2 = 0;
++        const char *type = find_attr(attrs, end, "type", &tl);
++        const char *name = find_attr(attrs, end, "name", &nl2);
++        const char *value = find_attr(attrs, end, "value", &vl2);
++        int kind = 0;
++        if (type && tl == 6 && s_ncmp(type, "hidden", 6) == 0) kind = 1;
++        if (type && tl == 6 && s_ncmp(type, "submit", 6) == 0) kind = 2;
++        int id = ctrl_add(kind, name, nl2, value, vl2, kind == 2 ? "Submit" : "");
++        if (id && kind == 2 && value && vl2) {
++            ctrl_t *c = &ctrls[id - 1];
++            for (int i = 0; i < vl2 && i < (int)sizeof c->label - 1; i++) { c->label[i] = value[i]; c->label[i + 1] = 0; }
++        }
++        ctrl_item(id);
++        return;
++    }
+     if (name_is(n, nl, "img")) {
+         int vl;
+         const char *alt = find_attr(attrs, end, "alt", &vl);
+@@ -566,16 +709,332 @@
+ {
+     return name_is(n, nl, "script") || name_is(n, nl, "style") || name_is(n, nl, "noscript") ||
+            name_is(n, nl, "template") || name_is(n, nl, "svg") || name_is(n, nl, "iframe") ||
+-           name_is(n, nl, "object") || name_is(n, nl, "select") || name_is(n, nl, "textarea") ||
+-           name_is(n, nl, "button");
++           name_is(n, nl, "object") || name_is(n, nl, "select") || name_is(n, nl, "textarea");
++}
++
++/* ------------------------------------------------------- a small CSS layer --
++ * Tag, .class and #id rules from inline <style> blocks, plus style="...".
++ * Properties that need a full cascade/layout engine are deliberately ignored.
++ * Colours are quantised to the palette shared with the desktop. */
++
++#define S_FG     1
++#define S_BG     2
++#define S_SCALE  4
++#define S_ALIGN  8
++#define S_HIDE   16
++#define S_BOLD   32
++#define S_BORDER 64
++#define S_ITAL   128
++#define CSS_MAX  96
++
++typedef struct {
++    u16 set;
++    u8 fg, bg, border, scale, align, hidden, bold, ital;
++} style_t;
++typedef struct { char sel[28]; style_t st; } css_rule_t;
++static css_rule_t css[CSS_MAX];
++static int ncss;
++static int page_bg;
++
++static int span_is(const char *s, int n, const char *w)
++{
++    return n == s_len(w) && s_ncmp(s, w, n) == 0;
++}
++
++static void trim_span(const char **s, int *n)
++{
++    while (*n > 0 && (**s == ' ' || **s == '\t' || **s == '\r' || **s == '\n')) { (*s)++; (*n)--; }
++    while (*n > 0 && ((*s)[*n - 1] == ' ' || (*s)[*n - 1] == '\t' || (*s)[*n - 1] == '\r' || (*s)[*n - 1] == '\n')) (*n)--;
++}
++
++static int palette_rgb(int r, int g, int b)
++{
++    static const u8 cga[16][3] = {
++        {0,0,0},{0,0,170},{0,170,0},{0,170,170},{170,0,0},{170,0,170},{170,85,0},{170,170,170},
++        {85,85,85},{85,85,255},{85,255,85},{85,255,255},{255,85,85},{255,85,255},{255,255,85},{255,255,255} };
++    static const u8 hue[5][3] = { {255,70,60},{70,220,90},{70,130,255},{255,210,60},{230,230,245} };
++    int best = 15, bd = 0x7fffffff;
++    for (int i = 0; i < 16 + 40; i++) {
++        int pr, pg, pb;
++        if (i < 16) { pr = cga[i][0]; pg = cga[i][1]; pb = cga[i][2]; }
++        else {
++            int q = i - 16, h = q / 8, sh = q % 8;
++            pr = hue[h][0] * (30 + sh * 100 / 7) / 130;
++            pg = hue[h][1] * (30 + sh * 100 / 7) / 130;
++            pb = hue[h][2] * (30 + sh * 100 / 7) / 130;
++        }
++        int dr = r - pr, dg = g - pg, db = b - pb;
++        int d = dr * dr + dg * dg + db * db;
++        if (d < bd) { bd = d; best = i < 16 ? i : 216 + i - 16; }
++    }
++    return best;
++}
++
++static int hex_digit(char c)
++{
++    if (c >= '0' && c <= '9') return c - '0';
++    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
++    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
++    return -1;
++}
++
++static int css_color(const char *s, int n)
++{
++    trim_span(&s, &n);
++    for (int i = 0; i < n; i++) if (s[i] == '!') { n = i; break; }
++    trim_span(&s, &n);
++    if (n >= 4 && s[0] == '#') {
++        int v[6], count = n >= 7 ? 6 : 3;
++        for (int i = 0; i < count; i++) { v[i] = hex_digit(s[i + 1]); if (v[i] < 0) return -1; }
++        if (count == 3) return palette_rgb(v[0] * 17, v[1] * 17, v[2] * 17);
++        return palette_rgb(v[0] * 16 + v[1], v[2] * 16 + v[3], v[4] * 16 + v[5]);
++    }
++    static const struct { const char *name; u8 r, g, b; } named[] = {
++        {"black",0,0,0},{"white",255,255,255},{"red",255,0,0},{"green",0,128,0},
++        {"lime",0,255,0},{"blue",0,0,255},{"navy",0,0,128},{"yellow",255,255,0},
++        {"orange",255,165,0},{"purple",128,0,128},{"pink",255,192,203},{"cyan",0,255,255},
++        {"teal",0,128,128},{"gray",128,128,128},{"grey",128,128,128},{"silver",192,192,192},
++        {"maroon",128,0,0},{"olive",128,128,0},{"aqua",0,255,255},{"fuchsia",255,0,255}
++    };
++    for (unsigned i = 0; i < sizeof named / sizeof named[0]; i++)
++        if (span_is(s, n, named[i].name)) return palette_rgb(named[i].r, named[i].g, named[i].b);
++    if (n > 4 && s_ncmp(s, "rgb(", 4) == 0) {
++        int v[3] = {0,0,0}, at = 0;
++        for (int i = 4; i < n && at < 3;) {
++            while (i < n && (s[i] == ' ' || s[i] == ',')) i++;
++            int value = 0, digits = 0;
++            while (i < n && s[i] >= '0' && s[i] <= '9') { value = value * 10 + s[i++] - '0'; digits++; }
++            if (!digits) break;
++            v[at++] = value > 255 ? 255 : value;
++            while (i < n && s[i] != ',' && s[i] != ')') i++;
++            if (i < n && s[i] == ',') i++;
++        }
++        if (at == 3) return palette_rgb(v[0], v[1], v[2]);
++    }
++    return -1;
++}
++
++static int span_number(const char *s, int n)
++{
++    int v = 0, any = 0;
++    for (int i = 0; i < n; i++) {
++        if (s[i] >= '0' && s[i] <= '9') { v = v * 10 + s[i] - '0'; any = 1; }
++        else if (any) break;
++    }
++    return any ? v : -1;
++}
++
++static void css_declaration(style_t *st, const char *s, int n)
++{
++    int colon = -1;
++    for (int i = 0; i < n; i++) if (s[i] == ':') { colon = i; break; }
++    if (colon < 0) return;
++    const char *key = s, *val = s + colon + 1;
++    int kn = colon, vn = n - colon - 1;
++    trim_span(&key, &kn); trim_span(&val, &vn);
++    int c;
++    if (span_is(key, kn, "color")) {
++        if ((c = css_color(val, vn)) >= 0) { st->set |= S_FG; st->fg = (u8)c; }
++    } else if (span_is(key, kn, "background") || span_is(key, kn, "background-color")) {
++        if ((c = css_color(val, vn)) >= 0) { st->set |= S_BG; st->bg = (u8)c; }
++    } else if (span_is(key, kn, "border") || span_is(key, kn, "border-color")) {
++        const char *hash = NULL;
++        for (int i = 0; i < vn; i++) if (val[i] == '#') { hash = val + i; break; }
++        if (hash) { c = css_color(hash, vn - (int)(hash - val)); if (c >= 0) { st->set |= S_BORDER; st->border = (u8)c; } }
++        else if ((c = css_color(val, vn)) >= 0) { st->set |= S_BORDER; st->border = (u8)c; }
++    } else if (span_is(key, kn, "font-size")) {
++        int px = span_number(val, vn);
++        if (span_is(val, vn, "large")) px = 24;
++        if (span_is(val, vn, "x-large")) px = 32;
++        if (px > 0) { st->set |= S_SCALE; st->scale = (u8)(px >= 28 ? 3 : px >= 20 ? 2 : 1); }
++    } else if (span_is(key, kn, "text-align")) {
++        st->set |= S_ALIGN;
++        st->align = (u8)(span_is(val, vn, "center") ? 1 : span_is(val, vn, "right") ? 2 : 0);
++    } else if (span_is(key, kn, "display") && span_is(val, vn, "none")) {
++        st->set |= S_HIDE; st->hidden = 1;
++    } else if (span_is(key, kn, "font-weight")) {
++        st->set |= S_BOLD; st->bold = (u8)(span_is(val, vn, "bold") || span_number(val, vn) >= 600);
++    } else if (span_is(key, kn, "font-style")) {
++        st->set |= S_ITAL; st->ital = (u8)span_is(val, vn, "italic");
++    }
++}
++
++static void css_declarations(style_t *st, const char *s, int n)
++{
++    int start = 0;
++    for (int i = 0; i <= n; i++) {
++        if (i != n && s[i] != ';') continue;
++        css_declaration(st, s + start, i - start);
++        start = i + 1;
++    }
++}
++
++static int selector_ok(const char *s, int n)
++{
++    if (!n || n >= (int)sizeof css[0].sel) return 0;
++    for (int i = 0; i < n; i++)
++        if (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n' || s[i] == '>' ||
++            s[i] == '+' || s[i] == '~' || s[i] == ':' || s[i] == '[' || s[i] == ']') return 0;
++    return 1;
++}
++
++static void css_feed(const char *s, int n)
++{
++    int p = 0;
++    while (p < n && ncss < CSS_MAX) {
++        while (p < n && (s[p] == ' ' || s[p] == '\t' || s[p] == '\r' || s[p] == '\n' || s[p] == '}')) p++;
++        if (p + 1 < n && s[p] == '/' && s[p + 1] == '*') {
++            p += 2; while (p + 1 < n && !(s[p] == '*' && s[p + 1] == '/')) p++; p += 2; continue;
++        }
++        int ss = p;
++        while (p < n && s[p] != '{') p++;
++        if (p >= n) break;
++        int se = p++, ds = p;
++        while (p < n && s[p] != '}') p++;
++        int de = p;
++        if (p < n) p++;
++        int part = ss;
++        for (int i = ss; i <= se && ncss < CSS_MAX; i++) {
++            if (i != se && s[i] != ',') continue;
++            const char *sel = s + part; int sn = i - part;
++            trim_span(&sel, &sn);
++            if (selector_ok(sel, sn)) {
++                css_rule_t *r = &css[ncss];
++                for (int k = 0; k < sn; k++) r->sel[k] = sel[k];
++                r->sel[sn] = 0;
++                for (unsigned k = 0; k < sizeof r->st; k++) ((u8 *)&r->st)[k] = 0;
++                css_declarations(&r->st, s + ds, de - ds);
++                if (r->st.set) ncss++;
++            }
++            part = i + 1;
++        }
++    }
++}
++
++static int css_match(const css_rule_t *r, const char *n, int nl, const char *attrs, const char *end)
++{
++    const char *sel = r->sel;
++    if (sel[0] == '.') {
++        int vl; const char *v = find_attr(attrs, end, "class", &vl);
++        if (!v) return 0;
++        int want = s_len(sel + 1), start = 0;
++        for (int i = 0; i <= vl; i++) {
++            if (i != vl && v[i] != ' ' && v[i] != '\t') continue;
++            if (i - start == want && s_ncmp(v + start, sel + 1, want) == 0) return 1;
++            start = i + 1;
++        }
++        return 0;
++    }
++    if (sel[0] == '#') {
++        int vl; const char *v = find_attr(attrs, end, "id", &vl);
++        return v && span_is(v, vl, sel + 1);
++    }
++    return span_is(n, nl, sel);
++}
++
++static void apply_style(const style_t *st)
++{
++    if (st->set & S_FG) { L.fg = st->fg; L.css_flags |= F_COLOR; }
++    if (st->set & S_BG) { L.bg = st->bg; L.css_flags |= F_BGCOL; }
++    if (st->set & S_BORDER) { L.border = st->border; L.css_flags |= F_BORDER; }
++    if (st->set & S_SCALE) L.scale = st->scale;
++    if (st->set & S_ALIGN) L.align = st->align;
++    if (st->set & S_HIDE) L.hidden = st->hidden;
++    if (st->set & S_BOLD) L.bold_n = st->bold;
++    if (st->set & S_ITAL) L.ital_n = st->ital;
++}
++
++typedef struct {
++    char tag[16];
++    int scale, bold_n, ital_n, head, link;
++    int fg, bg, border, align, hidden;
++    u16 css_flags;
++    int box, x, y, w, box_fg, box_bg;
++    u16 box_flags;
++} style_frame_t;
++static style_frame_t style_stack[64];
++static int style_sp;
++
++static int void_tag(const char *n, int nl)
++{
++    return name_is(n,nl,"br") || name_is(n,nl,"hr") || name_is(n,nl,"img") || name_is(n,nl,"input") ||
++           name_is(n,nl,"meta") || name_is(n,nl,"link") || name_is(n,nl,"source") || name_is(n,nl,"wbr") ||
++           name_is(n,nl,"embed") || name_is(n,nl,"param") || name_is(n,nl,"area") || name_is(n,nl,"base") || name_is(n,nl,"col");
++}
++
++static int box_tag(const char *n, int nl)
++{
++    return (nl == 2 && n[0] == 'h' && n[1] >= '1' && n[1] <= '6') ||
++           name_is(n,nl,"body") || name_is(n,nl,"div") || name_is(n,nl,"p") || name_is(n,nl,"section") ||
++           name_is(n,nl,"article") || name_is(n,nl,"header") || name_is(n,nl,"footer") || name_is(n,nl,"main") ||
++           name_is(n,nl,"nav") || name_is(n,nl,"aside") || name_is(n,nl,"form") || name_is(n,nl,"blockquote") ||
++           name_is(n,nl,"ul") || name_is(n,nl,"ol") || name_is(n,nl,"li") || name_is(n,nl,"table") ||
++           name_is(n,nl,"tr") || name_is(n,nl,"td") || name_is(n,nl,"th") || name_is(n,nl,"pre");
++}
++
++static void open_tag(const char *n, int nl, const char *attrs, const char *end)
++{
++    if (void_tag(n, nl) || style_sp >= (int)(sizeof style_stack / sizeof style_stack[0])) {
++        do_tag(n, nl, 0, attrs, end); return;
++    }
++    style_frame_t *f = &style_stack[style_sp++];
++    for (unsigned i = 0; i < sizeof *f; i++) ((u8 *)f)[i] = 0;
++    for (int i = 0; i < nl && i < 15; i++) f->tag[i] = n[i];
++    f->tag[nl < 15 ? nl : 15] = 0;
++    f->scale = L.scale; f->bold_n = L.bold_n; f->ital_n = L.ital_n; f->head = L.head; f->link = L.link;
++    f->fg = L.fg; f->bg = L.bg; f->border = L.border; f->align = L.align; f->hidden = L.hidden; f->css_flags = L.css_flags;
++
++    do_tag(n, nl, 0, attrs, end);
++    style_t own;
++    for (unsigned i = 0; i < sizeof own; i++) ((u8 *)&own)[i] = 0;
++    for (int i = 0; i < ncss; i++) if (css_match(&css[i], n, nl, attrs, end)) {
++        apply_style(&css[i].st); own.set |= css[i].st.set;
++    }
++    int sl;
++    const char *inline_style = find_attr(attrs, end, "style", &sl);
++    if (inline_style) {
++        style_t in;
++        for (unsigned i = 0; i < sizeof in; i++) ((u8 *)&in)[i] = 0;
++        css_declarations(&in, inline_style, sl);
++        apply_style(&in); own.set |= in.set;
++    }
++    if (name_is(n, nl, "body") && (own.set & S_BG)) page_bg = L.bg;
++    if (box_tag(n, nl) && (own.set & (S_BG | S_BORDER))) {
++        f->box = 1;
++        f->x = L.left - 6; if (f->x < 0) f->x = 0;
++        f->y = L.y + ((L.pend && L.y > 0) ? L.pend : 0);
++        if (name_is(n, nl, "body")) f->y = 0;
++        f->w = L.right - L.left + 12;
++        f->box_fg = L.border; f->box_bg = L.bg;
++        f->box_flags = ((own.set & S_BG) ? F_BGCOL : 0) | ((own.set & S_BORDER) ? F_BORDER : 0);
++    }
++}
++
++static void close_tag(const char *n, int nl, const char *attrs, const char *end)
++{
++    do_tag(n, nl, 1, attrs, end);
++    if (style_sp <= 0) return;
++    style_frame_t *f = &style_stack[style_sp - 1];
++    if (!span_is(n, nl, f->tag)) return;
++    if (f->box) {
++        int bottom = L.y + L.lineh + 4;
++        if (bottom <= f->y) bottom = f->y + 4;
++        add_box(f->x, f->y, f->w, bottom - f->y, f->box_fg, f->box_bg, f->box_flags);
++    }
++    L.scale = f->scale; L.bold_n = f->bold_n; L.ital_n = f->ital_n; L.head = f->head; L.link = f->link;
++    L.fg = f->fg; L.bg = f->bg; L.border = f->border; L.align = f->align; L.hidden = f->hidden; L.css_flags = f->css_flags;
++    style_sp--;
+ }
+ 
+ static void layout(const char *html, int len, int force_text)
+ {
+     nitems = 0; pool_n = 0; nlinks = 0; title[0] = 0;
++    ncss = 0; style_sp = 0; page_bg = WHITE; nforms = 0; nctrls = 0;
+     L.base_left = 14; L.left = 14; L.right = PW - SB_W - 12;
+     L.x = L.left; L.y = 8; L.lineh = 0; L.pend = 0;
+     L.scale = 1; L.bold_n = L.code_n = L.ital_n = L.head = L.pre = L.indent = L.link = L.in_title = 0;
++    L.fg = L.bg = L.border = L.align = L.hidden = 0; L.css_flags = 0;
++    L.form = L.in_button = 0; L.button_label[0] = 0;
+     L.pending_space = 0; L.list_depth = 0; L.wn = 0;
+ 
+     if (force_text) { L.pre = 1; L.code_n = 1; }
+@@ -619,17 +1078,21 @@
+         for (int m = 0; m < ncp; m++) name[m] = lc(html[ns + m]);
+         name[ncp] = 0;
+         if (!closing && is_skip_tag(name, ncp)) {
+-            /* skip to the matching close tag */
+-            int m = k + 1;
++            /* Skip non-document content. A style block is still useful to
++             * the small CSS layer before its rules are discarded. */
++            int content = k < len ? k + 1 : len;
++            int m = content;
+             while (m + 2 + ncp < len) {
+                 if (html[m] == '<' && html[m + 1] == '/' && s_ncmp(html + m + 2, name, ncp) == 0) break;
+                 m++;
+             }
++            if (name_is(name, ncp, "style") && m >= content) css_feed(html + content, m - content);
+             while (m < len && html[m] != '>') m++;
+             i = m + 1;
+             continue;
+         }
+-        do_tag(name, ncp, closing, html + j, html + (k < len ? k : len));
++        if (closing) close_tag(name, ncp, html + j, html + (k < len ? k : len));
++        else open_tag(name, ncp, html + j, html + (k < len ? k : len));
+         i = k + 1;
+     }
+     flush_word();
+@@ -639,7 +1102,6 @@
+ 
+ /* ------------------------------------------------------ urls & history -- */
+ 
+-#define URLMAX 300
+ #define HIST 24
+ static char cur_url[URLMAX];
+ static char hist_url[HIST][URLMAX];
+@@ -648,6 +1110,55 @@
+ static char status[120];
+ static int  page_secure;
+ 
++/* Back/Forward should not have to cross the network again.  Four bounded
++ * copies are enough for ordinary reading; oversized pages simply bypass
++ * the cache instead of evicting everything else. */
++static struct {
++    char url[URLMAX];
++    char *data;
++    int len, used;
++    u32 age;
++} cache[CACHE_N];
++static char *cache_mem;
++static u32 cache_clock;
++static int cache_hits;
++
++static int str_eq(const char *a, const char *b)
++{
++    int i = 0;
++    while (a[i] && a[i] == b[i]) i++;
++    return a[i] == b[i];
++}
++
++static int cache_find(const char *url)
++{
++    for (int i = 0; i < CACHE_N; i++) {
++        if (!cache[i].used || !cache[i].data || !str_eq(cache[i].url, url)) continue;
++        cache[i].age = ++cache_clock;
++        cache_hits++;
++        return i;
++    }
++    return -1;
++}
++
++static void cache_store(const char *url, const char *data, int len)
++{
++    if (!cache_mem || len <= 0 || len > CACHE_CAP) return;
++    int slot = -1;
++    for (int i = 0; i < CACHE_N; i++) if (cache[i].used && str_eq(cache[i].url, url)) { slot = i; break; }
++    if (slot < 0) for (int i = 0; i < CACHE_N; i++) if (!cache[i].used) { slot = i; break; }
++    if (slot < 0) {
++        slot = 0;
++        for (int i = 1; i < CACHE_N; i++) if (cache[i].age < cache[slot].age) slot = i;
++    }
++    for (int i = 0; i < len; i++) cache[slot].data[i] = data[i];
++    cache[slot].data[len] = 0;
++    s_cpy(cache[slot].url, url, URLMAX);
++    cache[slot].len = len;
++    cache[slot].age = ++cache_clock;
++    cache[slot].used = 1;
++}
++
+ static int has_prefix(const char *s, const char *p) { return s_ncmp(s, p, s_len(p)) == 0; }
+ 
+ /* scheme://host[:port] of an address */
+@@ -730,15 +1241,30 @@
+ 
+ static char addr[URLMAX];           /* what the address bar shows or is being typed */
+ static int  addr_focus, addr_sel;
++static int  input_focus, hover_ctrl;
+ static int  hover_link, hover_what; /* hover_what: toolbar button under the pointer */
+ static int  loading;
+ static int  dragging, drag_dy;
+ static int  mx, my, mb, pmb;
+ 
+ static const char *START_PAGE =
+-    "<html><head><title>PicoOS browser</title></head><body>"
+-    "<h1>PicoOS Browser</h1>"
+-    "<p>Type an address or a search in the bar above and press Enter. Click a link to follow it.</p>"
++    "<html><head><title>PicoOS Web 2.2</title><style>"
++    "body{background:#f4f7fb;color:#17233b}"
++    "h1,h2{color:#174a9c}"
++    ".card{background:#ffffff;border:1px solid #8fa8c8}"
++    ".note{color:#65718a}"
++    "</style></head><body>"
++    "<h1>PicoOS Web 2.2</h1>"
++    "<p class=note>A major step from plain text toward a usable graphical browser. This is not Chrome.</p>"
++    "<p>Type an address or search above, use the form below, or click a link.</p>"
++    "<div class=card>"
++    "<h2>Search the web</h2>"
++    "<form action=\"https://lite.duckduckgo.com/lite/\" method=get>"
++    "<input type=text name=q value=\"\">"
++    "<input type=submit value=Search>"
++    "</form>"
++    "<p class=note>The search is a real GET form, rendered on this start page by the new layout engine.</p>"
++    "</div>"
+     "<h2>Try these</h2>"
+     "<ul>"
+     "<li><a href=\"https://example.com/\">example.com</a> - the smallest page on the web</li>"
+@@ -748,12 +1274,16 @@
+     "<li><a href=\"https://lite.duckduckgo.com/lite/\">DuckDuckGo Lite</a> - search</li>"
+     "<li><a href=\"http://info.cern.ch/\">info.cern.ch</a> - the first website ever made</li>"
+     "</ul>"
+-    "<h2>Good to know</h2>"
++    "<h2>New in this version</h2>"
+     "<ul>"
+-    "<li>Pages show their text, headings, lists and links. Pictures, styling and scripts are skipped.</li>"
+-    "<li>https works. The padlock is amber because this system encrypts the connection but does not verify who is at the other end.</li>"
+-    "<li>Keys: <b>L</b> address bar, <b>Backspace</b> back, <b>R</b> reload, arrows and Page Up / Down scroll.</li>"
++    "<li>Inline CSS colours, backgrounds, borders, font sizes and alignment.</li>"
++    "<li>Text fields and submit buttons for ordinary GET forms.</li>"
++    "<li>Back and Forward use a four-page cache; Reload still fetches a fresh copy.</li>"
++    "<li>Home, Back, Forward and Reload are one click away.</li>"
++    "<li>Faster response buffering, a larger TCP receive window and 1 ms mouse polling.</li>"
+     "</ul>"
++    "<p class=note>Images still use alt text. External CSS, JavaScript and video playback (including YouTube) are not implemented yet. HTTPS encrypts, but the amber padlock means identity is not verified.</p>"
++    "<p>Keys: <b>L</b> address bar, <b>Backspace</b> back, <b>R</b> reload, arrows and Page Up / Down scroll.</p>"
+     "</body></html>";
+ 
+ static void load_html_string(const char *html, int is_start)
+@@ -788,12 +1318,53 @@
+ static void present(void);
+ static int need_draw;              /* a load finished: the screen must be redrawn */
+ 
+-/* fetch + lay out. Returns 0 on success. */
+-static int fetch(const char *url)
++static void display_page(u32 got, const char *st, int cached)
++{
++    page[got < PAGE_MAX ? got : PAGE_MAX - 1] = 0;
++
++    /* HTML or plain text? Look for a tag near the top. */
++    int is_html = 0;
++    for (u32 i = 0; i < got && i < 2000; i++)
++        if (page[i] == '<' && ((page[i + 1] >= 'a' && page[i + 1] <= 'z') || (page[i + 1] >= 'A' && page[i + 1] <= 'Z') || page[i + 1] == '!')) { is_html = 1; break; }
++    layout(page, (int)got, !is_html);
++    scroll = 0;
++    need_draw = 1;
++
++    char b[120]; b[0] = 0;
++    if (cached) s_cat(b, "Cached (no network)", sizeof b);
++    else s_cat(b, st[0] ? st : "Done", sizeof b);
++    s_cat(b, "  -  ", sizeof b);
++    char n[16]; app_itoa((int)got, n);
++    s_cat(b, n, sizeof b); s_cat(b, " bytes", sizeof b);
++    set_status(b);
++}
++
++/* Fetch + lay out. Back/Forward can use the bounded page cache; Reload
++ * deliberately bypasses it. Returns 0 on success. */
++static int fetch(const char *url, int use_cache)
+ {
++    input_focus = 0; hover_ctrl = 0; hover_link = 0;
++    s_cpy(addr, url, sizeof addr);
++    if (str_eq(url, "about:home")) {
++        load_html_string(START_PAGE, 1);
++        set_status("Home");
++        need_draw = 1;
++        return 0;
++    }
++    if (use_cache) {
++        int ci = cache_find(url);
++        if (ci >= 0) {
++            int n = cache[ci].len;
++            for (int i = 0; i < n; i++) page[i] = cache[ci].data[i];
++            page[n] = 0;
++            page_secure = has_prefix(url, "https://");
++            display_page((u32)n, "", 1);
++            return 0;
++        }
++    }
++
+     loading = 1;
+     set_status("Loading...");
+-    s_cpy(addr, url, sizeof addr);
+     draw(); present();
+ 
+     u32 got = 0;
+@@ -810,21 +1381,8 @@
+         return r;
+     }
+     page[got < PAGE_MAX ? got : PAGE_MAX - 1] = 0;
+-
+-    /* HTML or plain text? Look for a tag near the top. */
+-    int is_html = 0;
+-    for (u32 i = 0; i < got && i < 2000; i++)
+-        if (page[i] == '<' && ((page[i + 1] >= 'a' && page[i + 1] <= 'z') || (page[i + 1] >= 'A' && page[i + 1] <= 'Z') || page[i + 1] == '!')) { is_html = 1; break; }
+-    layout(page, (int)got, !is_html);
+-    scroll = 0;
+-    {
+-        char b[120]; b[0] = 0;
+-        s_cat(b, st[0] ? st : "Done", sizeof b);
+-        s_cat(b, "  -  ", sizeof b);
+-        char n[16]; app_itoa((int)got, n);
+-        s_cat(b, n, sizeof b); s_cat(b, " bytes", sizeof b);
+-        set_status(b);
+-    }
++    cache_store(url, page, (int)got);
++    display_page(got, st, 0);
+     return 0;
+ }
+ 
+@@ -841,7 +1399,7 @@
+         hist_n = hist_pos + 1;
+     }
+     s_cpy(cur_url, url, URLMAX);
+-    fetch(url);
++    fetch(url, 1);
+ }
+ 
+ static void go_typed(void)
+@@ -856,7 +1414,7 @@
+         s_cat(alt, url + 8, sizeof alt);
+         s_cpy(hist_url[hist_pos], alt, URLMAX);
+         s_cpy(cur_url, alt, URLMAX);
+-        fetch(alt);
++        fetch(alt, 1);
+     }
+     addr_focus = 0;
+ }
+@@ -868,7 +1426,7 @@
+     hist_pos--;
+     s_cpy(cur_url, hist_url[hist_pos], URLMAX);
+     int s = hist_scroll[hist_pos];
+-    fetch(cur_url);
++    fetch(cur_url, 1);
+     scroll = s;
+ }
+ static void go_forward(void)
+@@ -878,10 +1436,10 @@
+     hist_pos++;
+     s_cpy(cur_url, hist_url[hist_pos], URLMAX);
+     int s = hist_scroll[hist_pos];
+-    fetch(cur_url);
++    fetch(cur_url, 1);
+     scroll = s;
+ }
+-static void reload(void) { if (cur_url[0]) { int s = scroll; fetch(cur_url); scroll = s; } }
++static void reload(void) { if (cur_url[0]) { int s = scroll; fetch(cur_url, 0); scroll = s; } }
+ 
+ /* ------------------------------------------------------------- drawing -- */
+ 
+@@ -913,10 +1471,19 @@
+     fill(x + 1, y + 6, 10, 8, c);
+     fill(x + 3, y + 1, 2, 5, c); fill(x + 7, y + 1, 2, 5, c); fill(x + 3, y + 1, 6, 2, c);
+ }
++static void home_icon(int x, int y, int c)
++{
++    for (int k = 0; k < 9; k++) {
++        fill(x + 13 - k, y + 4 + k, 2 * k + 3, 1, c);
++    }
++    fill(x + 6, y + 13, 17, 12, c);
++    fill(x + 13, y + 18, 5, 7, C_BAR);
++}
+ 
+ static int bx_back(void)  { return 6; }
+ static int bx_fwd(void)   { return 40; }
+ static int bx_reload(void){ return 74; }
++static int bx_home(void)  { return 108; }
+ 
+ static void button(int x, int what, int enabled)
+ {
+@@ -925,7 +1492,8 @@
+     int c = enabled ? C_TEXT : HGREY(5);
+     if (what == 1) arrow(x, 8, -1, c);
+     else if (what == 2) arrow(x, 8, 1, c);
+-    else reload_icon(x, 8, loading ? C_MUTED : c);
++    else if (what == 3) reload_icon(x, 8, loading ? C_MUTED : c);
++    else home_icon(x, 8, c);
+ }
+ 
+ static void draw(void)
+@@ -935,21 +1503,60 @@
+ 
+     /* ---- page ---- */
+     cx0 = 0; cy0 = TOOL_H; cx1 = PW - SB_W; cy1 = PH - STAT_H;
++    fill(0, TOOL_H, PW - SB_W, view_h(), page_bg);
+     int top = TOOL_H - scroll;
++
++    /* Outer boxes are appended after their children. Reverse order paints
++     * the outer background first and nested cards on top of it. */
++    for (int i = nitems - 1; i >= 0; i--) {
++        item_t *it = &items[i];
++        if (!(it->flags & F_BOX)) continue;
++        int y = it->y + top;
++        if (y + it->h < cy0 || y > cy1) continue;
++        if (it->flags & F_BGCOL) fill(it->x, y, it->w, it->h, it->bg);
++        if (it->flags & F_BORDER) frame(it->x, y, it->w, it->h, it->fg);
++    }
++
+     for (int i = 0; i < nitems; i++) {
+         item_t *it = &items[i];
++        if (it->flags & F_BOX) continue;
+         int y = it->y + top;
+-        int h = 16 * it->scale;
++        int h = it->h;
+         if (y + h < cy0) continue;
+         if (y > cy1) { if (it->y > scroll + view_h() + 200) break; continue; }
+         if (it->flags & F_RULE) { fill(it->x, y, it->w, 1, HGREY(5)); fill(it->x, y + 1, it->w, 1, HGREY(7)); continue; }
+         if (it->flags & F_BULLET) { fill(it->x, y, 5, 5, C_TEXT); continue; }
++        if (it->flags & (F_INPUT | F_BUTTON)) {
++            int id = it->link;
++            if (id <= 0 || id > nctrls) continue;
++            ctrl_t *c = &ctrls[id - 1];
++            int is_button = (it->flags & F_BUTTON) != 0;
++            int bg = (it->flags & F_BGCOL) ? it->bg : is_button ? (hover_ctrl == id ? HBLUE(5) : HBLUE(6)) : WHITE;
++            int fg = (it->flags & F_COLOR) ? it->fg : is_button ? WHITE : C_TEXT;
++            fill(it->x, y, it->w, 28, bg);
++            frame(it->x, y, it->w, 28, !is_button && input_focus == id ? HBLUE(7) : is_button ? HBLUE(3) : C_EDGE);
++            if (is_button) {
++                int n = it->len, tx = it->x + 12;
++                if (n * 8 < it->w - 16) tx = it->x + (it->w - n * 8) / 2;
++                text(tx, y + 6, pool + it->off, n, 1, fg, 1);
++            } else {
++                int maxc = (it->w - 16) / 8, n = s_len(c->value), start = 0;
++                if (input_focus == id && n > maxc) start = n - maxc;
++                int shown = n - start; if (shown > maxc) shown = maxc;
++                text(it->x + 8, y + 6, c->value + start, shown, 1, fg, 0);
++                if (input_focus == id && ((api->ms() / 500) & 1) == 0)
++                    fill(it->x + 8 + shown * 8, y + 5, 2, 18, fg);
++            }
++            continue;
++        }
++        if (it->flags & F_BGCOL) fill(it->x - 2, y - 1, it->w + 4, h + 2, it->bg);
+         int c = C_TEXT;
+         if (it->flags & F_CODE) c = C_CODE;
+         if (it->flags & F_ITAL) c = HGREY(3);
+         if (it->flags & F_HEAD) c = C_HEAD;
+         if (it->flags & F_MUTED) c = C_MUTED;
+         if (it->flags & F_LINK) c = (hover_link && it->link == hover_link) ? HBLUE(4) : C_LINK;
++        if (it->flags & F_COLOR) c = it->fg;
+         text(it->x, y, pool + it->off, it->len, it->scale, c, (it->flags & F_BOLD) != 0);
+         if (it->flags & F_LINK) {
+             int uw = it->w;
+@@ -979,8 +1586,9 @@
+     button(bx_back(), 1, hist_pos > 0);
+     button(bx_fwd(), 2, hist_pos + 1 < hist_n);
+     button(bx_reload(), 3, 1);
++    button(bx_home(), 6, 1);
+ 
+-    int fx = 112, fw = PW - fx - 66, fy = 8, fh = 28;
++    int fx = 146, fw = PW - fx - 66, fy = 8, fh = 28;
+     fill(fx, fy, fw, fh, WHITE);
+     frame(fx, fy, fw, fh, addr_focus ? HBLUE(6) : C_EDGE);
+     if (addr_focus) frame(fx + 1, fy + 1, fw - 2, fh - 2, HBLUE(6));
+@@ -1044,6 +1652,19 @@
+     return 0;
+ }
+ 
++static int control_at(int px, int py)
++{
++    if (py < TOOL_H || py >= PH - STAT_H || px >= PW - SB_W) return 0;
++    int yy = py - TOOL_H + scroll;
++    for (int i = 0; i < nitems; i++) {
++        item_t *it = &items[i];
++        if (!(it->flags & (F_INPUT | F_BUTTON))) continue;
++        if (px >= it->x && px < it->x + it->w && yy >= it->y && yy < it->y + 28) return it->link;
++        if (it->y > yy + 40) break;
++    }
++    return 0;
++}
++
+ static void click_link(int id)
+ {
+     char full[URLMAX];
+@@ -1051,16 +1672,56 @@
+     if (full[0]) navigate(full, 1);
+ }
+ 
++static void submit_form(int id)
++{
++    if (id <= 0 || id > nctrls) return;
++    ctrl_t *c = &ctrls[id - 1];
++    int form = c->form;
++    if (form <= 0 || form > nforms) return;
++    if (!forms[form - 1].method_get) {
++        set_status("POST forms are not supported yet; nothing was sent.");
++        input_focus = 0; need_draw = 1;
++        return;
++    }
++
++    char full[URLMAX];
++    if (forms[form - 1].action[0]) resolve(cur_url, forms[form - 1].action, full, sizeof full);
++    else s_cpy(full, cur_url, sizeof full);
++    if (!full[0]) return;
++    for (int i = 0; full[i]; i++) if (full[i] == '#') { full[i] = 0; break; }
++    if (!forms[form - 1].action[0])
++        for (int i = 0; full[i]; i++) if (full[i] == '?') { full[i] = 0; break; }
++
++    int has_query = 0;
++    for (int i = 0; full[i]; i++) if (full[i] == '?') has_query = 1;
++    int fields = 0;
++    for (int i = 0; i < nctrls; i++) {
++        ctrl_t *f = &ctrls[i];
++        if (f->form != form || f->type == 2 || !f->name[0]) continue;
++        char enc[160];
++        s_cat(full, has_query || fields ? "&" : "?", sizeof full);
++        url_encode(f->name, enc, sizeof enc); s_cat(full, enc, sizeof full);
++        s_cat(full, "=", sizeof full);
++        url_encode(f->value, enc, sizeof enc); s_cat(full, enc, sizeof full);
++        fields++;
++    }
++    input_focus = 0;
++    navigate(full, 1);
++}
++
+ static void handle_mouse(void)
+ {
+     int dirty_hover_link = link_at(mx, my);
++    int dirty_hover_ctrl = control_at(mx, my);
+     hover_what = 0;
+     if (in_rect(bx_back(), 8, 28, 28)) hover_what = 1;
+     else if (in_rect(bx_fwd(), 8, 28, 28)) hover_what = 2;
+     else if (in_rect(bx_reload(), 8, 28, 28)) hover_what = 3;
++    else if (in_rect(bx_home(), 8, 28, 28)) hover_what = 6;
+     else if (in_rect(PW - 58, 8, 50, 28)) hover_what = 4;
+-    else if (page_secure && in_rect(112 + 8, 8 + 7, 16, 16)) hover_what = 5;
++    else if (page_secure && in_rect(146 + 8, 8 + 7, 16, 16)) hover_what = 5;
+     hover_link = dirty_hover_link;
++    hover_ctrl = dirty_hover_ctrl;
+ 
+     int pressed = mb && !pmb;
+     if (dragging) {
+@@ -1075,12 +1736,14 @@
+         return;
+     }
+     if (!pressed) return;
++    input_focus = 0;
+ 
+     if (hover_what == 1) { go_back(); return; }
+     if (hover_what == 2) { go_forward(); return; }
+     if (hover_what == 3) { reload(); return; }
++    if (hover_what == 6) { navigate("about:home", 1); return; }
+     if (hover_what == 4) { go_typed(); return; }
+-    if (in_rect(112, 8, PW - 112 - 66, 28)) { addr_focus = 1; addr_sel = 1; return; }
++    if (in_rect(146, 8, PW - 146 - 66, 28)) { addr_focus = 1; addr_sel = 1; return; }
+     addr_focus = 0;
+     if (mx >= PW - SB_W && my >= TOOL_H && my < PH - STAT_H) {                /* scrollbar */
+         int th = view_h(), ms = max_scroll();
+@@ -1092,6 +1755,12 @@
+         }
+         return;
+     }
++    if (hover_ctrl) {
++        int id = hover_ctrl;
++        if (id > 0 && id <= nctrls && ctrls[id - 1].type == 2) submit_form(id);
++        else { input_focus = id; need_draw = 1; }
++        return;
++    }
+     if (hover_link) click_link(hover_link);
+ }
+ 
+@@ -1112,6 +1781,22 @@
+         }
+         return 0;
+     }
++    if (input_focus) {
++        int id = input_focus;
++        if (id > nctrls) { input_focus = 0; return 0; }
++        ctrl_t *c = &ctrls[id - 1];
++        if (k == 27) { input_focus = 0; return 0; }
++        if (k == '\n' || k == '\r') { submit_form(id); return 0; }
++        if (k == '\b' || k == 127) {
++            int l = s_len(c->value); if (l) c->value[l - 1] = 0;
++            return 0;
++        }
++        if (k >= 32 && k < 127) {
++            int l = s_len(c->value);
++            if (l < (int)sizeof c->value - 1) { c->value[l] = (char)k; c->value[l + 1] = 0; }
++        }
++        return 0;
++    }
+     int page_step = view_h() * 9 / 10;
+     switch (k) {
+     case 27: case 'q': return 1;
+@@ -1156,6 +1841,8 @@
+     pool  = (char *)api->malloc(POOL_MAX);
+     page  = (char *)api->malloc(PAGE_MAX);
+     if (!fb || !items || !pool || !page) { api->gfx_mode(0); api->puts("browser: out of memory\n"); return 1; }
++    cache_mem = (char *)api->malloc((size_t)CACHE_N * (CACHE_CAP + 1));
++    if (cache_mem) for (int i = 0; i < CACHE_N; i++) cache[i].data = cache_mem + i * (CACHE_CAP + 1);
+     set_palette();
+ 
+     status[0] = 0;
+@@ -1171,21 +1858,22 @@
+         while ((k = api->poll())) { quit |= handle_key(k); changed = 1; }
+ 
+         int bx, by, bb = 0;
+-        int old_hl = hover_link, old_hw = hover_what, old_scroll = scroll;
++        int old_hl = hover_link, old_hw = hover_what, old_hc = hover_ctrl, old_scroll = scroll;
+         pmb = mb;
+         if (api->mouse_px(&bx, &by, &bb)) { mx = bx; my = by; mb = bb; } else { mb = 0; }
+         handle_mouse();
+         int wh = api->mouse_wheel();
+         if (wh) { scroll -= wh * 48; clamp_scroll(); }
+-        if (hover_link != old_hl || hover_what != old_hw || scroll != old_scroll || dragging || need_draw) changed = 1;
++        if (hover_link != old_hl || hover_what != old_hw || hover_ctrl != old_hc || scroll != old_scroll || dragging || need_draw) changed = 1;
+         need_draw = 0;
+ 
+         u32 now = api->ms();
+-        if (addr_focus && now - last_blink >= 500) { last_blink = now; changed = 1; }
++        if ((addr_focus || input_focus) && now - last_blink >= 500) { last_blink = now; changed = 1; }
+         if (changed) { draw(); present(); }
+-        api->sleep(15);
++        /* Poll at the same cadence as GL3D; this also services USB mice. */
++        api->sleep(1);
+     }
+-    api->free(fb); api->free(items); api->free(pool); api->free(page);
++    api->free(fb); api->free(items); api->free(pool); api->free(page); api->free(cache_mem);
+     api->gfx_mode(0);
+     return 0;
+ }
+--- a/apps/menu.c
++++ b/apps/menu.c
+@@ -1,4 +1,4 @@
+-/* menu.c -- the PicoOS 2.1 desktop
++/* menu.c -- the PicoOS 2.2 desktop
+  *
+  * A light desktop built around the star wallpaper: a taskbar with a star
+  * Start button and a search box, a Start menu with every program, desktop
+@@ -358,7 +358,9 @@
+ 
+ static int hidden_prog(const char *n)
+ {
+-    return seq(n, "menu.pico") || seq(n, "classic.pico");
++    /* GL3D remains available to the kernel/program loader, but is not a
++       desktop program any more.  Do not show it in Start, icons or search. */
++    return seq(n, "menu.pico") || seq(n, "classic.pico") || seq(n, "gl3d.pico");
+ }
+ 
+ static void display_name(const char *file, char *out)
+@@ -743,7 +745,7 @@
+     char s[96], cpu[128];
+     int y = cy + 14;
+     ic_pc(cx + 14, y);
+-    T(cx + 70, y + 2, "PicoOS Pro 2.1", P_TEXT);
++    T(cx + 70, y + 2, "PicoOS Pro 2.2", P_TEXT);
+     s[0] = 0; num(s, W); scat(s, "x"); num(s, H); scat(s, " screen");
+     T(cx + 70, y + 22, s, P_MUTED);
+     y += 64;
+@@ -823,7 +825,7 @@
+     star(cx + cw / 2, cy + 62, 40, P_ACC);
+     star(cx + cw / 2 - 74, cy + 36, 11, P_ACCS);
+     star(cx + cw / 2 + 74, cy + 36, 11, P_ACCS);
+-    TC(cx, cy + 118, cw, "PicoOS Pro 2.1", P_TEXT);
++    TC(cx, cy + 118, cw, "PicoOS Pro 2.2", P_TEXT);
+     TC(cx, cy + 142, cw, "built from scratch", P_MUTED);
+     TC(cx, cy + 170, cw, "USB 1.1 / 2.0 / 3.x mouse + keyboard", P_MUTED);
+     TC(cx, cy + 192, cw, "free and open source (MIT licence)", P_MUTED);
+@@ -913,7 +915,8 @@
+     int ram=m.total ? (int)((m.used*100)/m.total) : 0;
+     u32 dt=ticks-hist_last_ticks, ms=now-hist_last_ms;
+     int cpu=(ms && dt)?(int)((dt*1000)/(ms*10)):0;
+-    if(cpu>100) cpu=100; if(cpu<0) cpu=0;
++    if (cpu > 100) cpu = 100;
++    if (cpu < 0) cpu = 0;
+     ram_hist[hist_head]=ram; cpu_hist[hist_head]=cpu;
+     hist_head=(hist_head+1)%GRAPH_N; if(hist_n<GRAPH_N) hist_n++;
+     hist_last_ms=now; hist_last_ticks=ticks;
+@@ -928,7 +931,7 @@
+ }
+ static void paint_graph(win_t *x,int cx,int cy,int cw,int ch)
+ {
+-    (void)x; int gx=cx+16, gy=cy+102, gw=cw-32, gh=100;
++    (void)x; (void)ch; int gx=cx+16, gy=cy+102, gw=cw-32, gh=100;
+     R(gx,gy,gw,gh,P_WIN); frame(gx,gy,gw,gh,P_BORDER);
+     for(int i=1;i<5;i++) { int yy=gy+gh*i/5; R(gx+1,yy,gw-2,1,P_ALT); }
+     T(gx+4,gy+4,"100%",P_DIM); T(gx+4,gy+gh-18,"0%",P_DIM);
+@@ -979,13 +982,13 @@
+ 
+ static char net_msg1[64], net_msg2[64];
+ static int  net_col = P_MUTED;
+-static char net_page[2048];
++static int  net_busy, net_test;
+ 
+ static void net_btn_rect(win_t *x, int i, int *bx, int *by, int *bw, int *bh)
+ {
+     int cx = x->x + 1, cy = x->y + TITLE_H, cw = x->w - 2;
+     *bx = cx + 18; *bw = cw - 36; *bh = 36;
+-    *by = cy + 160 + i * 44;
++    *by = cy + 244 + i * 44;
+ }
+ 
+ static void paint_net(win_t *x, int cx, int cy, int cw, int ch)
+@@ -1005,7 +1008,7 @@
+         T(cx + 44, cy + 38, st, up ? P_TEXT : P_ORANGE);
+         T(cx + 18, cy + 66, up ? "Connected. Open the browser or test the link." :
+                                   "Press Connect to get an address.", P_MUTED);
+-        char det[200];
++        char det[512];
+         if (api->net_detail(det, sizeof det) == 0) {
+             int ly = cy + 92, st0 = 0;
+             for (int i = 0;; i++) {
+@@ -1573,7 +1576,7 @@
+     for (int i = 0; i < 5; i++) {
+         if (!inside(x, y, px + 5, py + 5 + i * 30, w - 10, 28)) continue;
+         if (i == 0) {
+-            api->fs_write("New Text File.txt", "PicoOS Pro 2.1\n", 15);
++            api->fs_write("New Text File.txt", "PicoOS Pro 2.2\n", 15);
+         } else if (i == 1) {
+             wall_theme = (wall_theme + 1) % 3;
+             apply_wall_theme(wall_theme);
+@@ -1603,7 +1606,7 @@
+     case 2: win_open(W_USB, 520, 360, 0); break;
+     case 3: open_terminal(); break;
+     case 4: open_start(); break;
+-    case 5: win_open(W_NET, 460, 420, 0); break;
++    case 5: win_open(W_NET, 460, 460, 0); break;
+     case 6: if (app_open("browser.pico") < 0) run_fullscreen("browser.pico"); break;
+     }
+ }
+@@ -1698,11 +1701,72 @@
+     damage_task();
+ }
+ 
++static void net_finish(int r)
++{
++    int was_test = net_test;
++    net_busy = 0;
++    net_test = 0;
++    if (r < 0) {
++        char st[96];
++        int have = api->net_status(st, sizeof st);
++        int up = have == 0 && !contains(st, "no address");
++        if (was_test && up) {
++            if (r == -2) {
++                char detail[64]; u32 got = 0, ms = 0;
++                if (api->net_test_info(&got, &ms, detail, sizeof detail) == 0 && detail[0]) {
++                    net_say("Connected, but name lookup (DNS) failed.", detail, P_ORANGE);
++                    return;
++                }
++            }
++            net_say(r == -2 ? "Connected, but name lookup (DNS) failed." :
++                    r == -3 ? "Connected, but the website did not answer." : "The test download failed.",
++                    r == -2 ? "No usable answer from the available DNS servers." :
++                              "Check the router or try again.", P_ORANGE);
++        } else if (r == -2) {
++            net_say("No carrier from the network card.", "Check the cable and the router port.", P_ORANGE);
++        } else if (r == -3) {
++            net_say("No DHCP answer or learned gateway.", "Cable link can be OK; see RX/DHCP counters.", P_ORANGE);
++        } else if (r == -4) {
++            net_say("Gateway found, no free address confirmed.", "See the ARP and IPv4 counters below.", P_ORANGE);
++        } else if (r == -10 || r == -12) {
++            net_say("Could not start the network task.", "Close a program and try again.", P_ORANGE);
++        } else {
++            net_say("No address from DHCP or fallback.", "See TX, RX and DHCP counters below.", P_ORANGE);
++        }
++        return;
++    }
++    if (!was_test) {
++        net_say("Connected.", "Press Open Web Browser to start.", P_GREEN);
++        return;
++    }
++    u32 got = 0, dt = 0;
++    char status[40], a[64], b[64];
++    if (api->net_test_info(&got, &dt, status, sizeof status) < 0) {
++        net_say("The test result is not available.", "Please run Test connection again.", P_ORANGE);
++        return;
++    }
++    a[0] = 0; scat(a, status);
++    b[0] = 0; num(b, (int)got); scat(b, " bytes in "); num(b, (int)dt); scat(b, " ms. The internet works.");
++    net_say(a, b, P_GREEN);
++}
++
++/* Called from the desktop event loop, never from inside a click handler. */
++static void net_service(void)
++{
++    if (!net_busy) return;
++    int r = api->net_poll();
++    if (r != 1) net_finish(r);
++}
++
+ /* 0 = connect, 1 = connect and test, 2 = browser */
+ static void net_action(int i)
+ {
+     char st[96];
+     if (i == 2) {
++        if (net_busy) {
++            net_say("The network operation is still running.", "The desktop is available; open the browser afterwards.", P_MUTED);
++            return;
++        }
+         if (app_open("browser.pico") < 0) run_fullscreen("browser.pico");
+         return;
+     }
+@@ -1710,29 +1774,22 @@
+         net_say("No network card found.", "There is nothing to connect with yet.", P_ORANGE);
+         return;
+     }
+-    net_say("Connecting...", "Asking the router for an address.", P_MUTED);
+-    flush();
+-    if (api->net_up() < 0) {
+-        net_say("No answer from the network.", "Is the cable plugged in?", P_ORANGE);
++    if (net_busy) {
++        net_say("The network operation is still running.", "The mouse and desktop remain available.", P_MUTED);
+         return;
+     }
+-    if (i == 0) { net_say("Connected.", "Press Open Web Browser to start.", P_GREEN); return; }
+-
+-    net_say("Testing...", "Fetching http://example.com/", P_MUTED);
+-    flush();
+-    u32 got = 0, t0 = api->ms();
+-    char status[40], a[64], b[64];
+-    int r = api->net_get("http://example.com/", net_page, sizeof net_page - 1, &got, status, sizeof status);
+-    u32 dt = api->ms() - t0;
++    net_test = i;
++    net_say(i ? "Testing in the background..." : "Connecting in the background...",
++            i ? "Fetching http://example.com/ without blocking." :
++                "Trying DHCP; the mouse and desktop remain available.", P_MUTED);
++    int r = api->net_start(i);
++    if (r == 1) { net_busy = 1; return; }
+     if (r < 0) {
+-        net_say(r == -2 ? "Connected, but name lookup (DNS) failed." :
+-                r == -3 ? "Connected, but the website did not answer." : "The test download failed.",
+-                "Check the router or try again.", P_ORANGE);
++        net_test = 0;
++        net_say("Could not start the network task.", "Close a program and try again.", P_ORANGE);
+         return;
+     }
+-    a[0] = 0; scat(a, status);
+-    b[0] = 0; num(b, (int)got); scat(b, " bytes in "); num(b, (int)dt); scat(b, " ms. The internet works.");
+-    net_say(a, b, P_GREEN);
++    net_finish(0);
+ }
+ 
+ static void click(int x, int y)
+@@ -1770,7 +1827,7 @@
+         net_action(hv - 1400);
+         return;
+     }
+-    if (hv == 1450) { win_open(W_NET, 460, 420, 0); return; }
++    if (hv == 1450) { win_open(W_NET, 460, 460, 0); return; }
+     if (hv >= 600 && hv < 700) {
+         int id = hv - 600;
+         win_t *w = &wins[id];
+@@ -2040,6 +2097,7 @@
+             damage_task();
+         }
+ 
++        net_service();
+         app_service();
+         flush();
+ 
+@@ -2050,7 +2108,9 @@
+                 if (!running) break;
+             }
+         }
+-        api->sleep(10);
++        /* Match GL3D's 1 ms input cadence.  mouse_px() also services USB
++           input, so long desktop sleeps directly make the pointer lag. */
++        api->sleep(1);
+     }
+     api->cursor_at(0, 0, 0);
+     api->cursor(1);
+--- a/apps/netinfo.c
++++ b/apps/netinfo.c
+@@ -35,10 +35,15 @@
+     }
+ 
+     api->puts("address  : ");
+-    if (api->net_up() < 0) {
++    int up = api->net_up();
++    if (up < 0) {
+         api->setcolor(12, 0);
+-        api->puts("no answer from a DHCP server (is the cable in?)\n");
++        api->puts(up == -2 ? "no carrier; check the cable and router port\n" :
++                  up == -3 ? "no DHCP answer and no gateway learned from traffic\n" :
++                  up == -4 ? "gateway found, but no free address was confirmed\n" :
++                             "DHCP and passive configuration both failed\n");
+         api->setcolor(7, 0);
++        api->puts("Open Network for TX, RX, ARP, IPv4 and DHCP counters.\n");
+         return;
+     }
+     api->net_status(st, sizeof st);
+--- a/apps/picoapp.h
++++ b/apps/picoapp.h
+@@ -172,10 +172,15 @@
+ 
+     /* ---- api v17 ---- */
+     int  (*net_detail)(char *buf, int max);     /* lines separated by \n */
++
++    /* ---- api v18: nonblocking desktop connect/test ---- */
++    int  (*net_start)(int test);                /* 1 busy, 0 done, <0 error */
++    int  (*net_poll)(void);
++    int  (*net_test_info)(u32 *got, u32 *ms, char *status, int max);
+ } picoapi_t;
+ 
+ #ifndef PICOOS_VERSION
+-#define PICOOS_VERSION  "2.1"
++#define PICOOS_VERSION  "2.2"
+ #endif
+ 
+ extern picoapi_t *api;
+--- a/include/net.h
++++ b/include/net.h
+@@ -21,7 +21,7 @@
+ #define NET_MAX_NIC  4
+ #define NET_MTU      1514
+ #define NET_TCP_MAX  4
+-#define NET_TCP_BUF  16384       /* bytes of incoming stream buffered (power of two) */
++#define NET_TCP_BUF  65536       /* 64 KiB receive window; power of two required */
+ 
+ struct netif;
+ 
+@@ -46,7 +46,12 @@
+     u8   gmac[6];                /* the router's hardware address     */
+ 
+     u32  rx_packets, tx_packets;
+-    u32  tx_ok;              /* of those, how many the card took     */
++    u32  tx_ok;              /* send calls the driver accepted        */
++    u32  tx_fail;            /* send calls that timed out or failed   */
++    u32  hw_resets;          /* driver recoveries after a stuck chip  */
++    u32  rx_arp, rx_ipv4, rx_dhcp;
++    u32  dhcp_offers, dhcp_acks;
++    u32  ip_source;          /* 0 none, 1 DHCP, 2 passive /24, 3 manual */
+     u32  chip;               /* revision bits the driver could read   */
+     char note[48];           /* one line from the driver ("phy ok")   */
+     void *priv;
+@@ -82,7 +87,12 @@
+               const u8 *data, u32 len, int broadcast);
+ int  net_dhcp(netif_t *n);       /* 0 = we have an address             */
+ int  net_autonet(netif_t *n);    /* read the network off the cable      */
+-int  net_need_ip(void);          /* dhcp on first use, 0 when we have one */
++int  net_need_ip(void);          /* DHCP, then passive fallback if needed */
++/* Optional single-worker API used by the desktop. url==NULL configures only;
++ * start returns 1 when queued, 0 when no work was needed, or a negative error. */
++int  net_job_start(const char *url);
++int  net_job_poll(void);
++int  net_job_test_info(u32 *got, u32 *ms, char *status, int max);
+ int  net_ping(u32 ip, u32 timeout_ms);
+ int  net_dns(const char *name, u32 *out, u32 timeout_ms);
+ int  net_http_get(const char *url, const char *file, u32 max, u32 *got,
+--- a/include/pico.h
++++ b/include/pico.h
+@@ -349,7 +349,7 @@
+ #define PICOOS_VERSION  "2.2"
+ #endif
+ 
+-#define PICOAPI_VERSION 17
++#define PICOAPI_VERSION 18
+ 
+ /* Which machine the code inside a .pico was compiled for. The kernel refuses
+  * anything that is not its own, so an x86 program on an ARM PicoOS gets a
+@@ -569,7 +569,7 @@
+      * the key queue for games: holding still counts after the press. */
+     int  (*keydown)(int code);
+ 
+-    /* ---- v14: PicoOS Pro 2.1 -- USB input and a real pointer ---- */
++    /* ---- v14: PicoOS Pro 2.2 -- USB input and a real pointer ---- */
+ 
+     /* Wheel clicks since the last call (positive = away from you). */
+     int  (*mouse_wheel)(void);
+@@ -606,7 +606,12 @@
+     int  (*win_cursor)(int id, int *col, int *row);          /* terminal cursor */
+ 
+     /* ---- api v17: what the network card is doing ---- */
+-    int  (*net_detail)(char *buf, int max);                  /* lines separated by \n */
++    int  (*net_detail)(char *buf, int max);     /* lines separated by \n */
++
++    /* ---- api v18: nonblocking desktop connect/test ---- */
++    int  (*net_start)(int test);                /* 1 busy, 0 done, <0 error */
++    int  (*net_poll)(void);
++    int  (*net_test_info)(u32 *got, u32 *ms, char *status, int max);
+ } picoapi_t;
+ 
+ int  pico_exec(const char *name, int argc, char **argv);
+--- a/kernel/exec.c
++++ b/kernel/exec.c
+@@ -236,9 +236,14 @@
+     return 0;
+ }
+ 
+-/* `net_need_ip` is what `wget` calls before it does anything: dhcp the
+- * first time, and a plain answer of "yes, you have one" after that. */
++/* `net_need_ip` is what `wget` calls before it does anything: DHCP the
++ * first time, with the same passive fallback as the Network window. */
+ static int  api_net_up(void)              { return net_need_ip(); }
++static int  api_net_start(int test)
++{ return net_job_start(test ? "http://example.com/" : NULL); }
++static int  api_net_poll(void)            { return net_job_poll(); }
++static int  api_net_test_info(u32 *g, u32 *m, char *s, int z)
++{ return net_job_test_info(g, m, s, z); }
+ 
+ static int  api_wifi_join(const char *ssid, const char *pass)
+ {
+@@ -462,23 +467,44 @@
+  * hardware address, how many packets went out and came back. */
+ static void dcat(char *b, int max, const char *s) { int l = (int)strlen(b); while (*s && l < max - 1) b[l++] = *s++; b[l] = 0; }
+ static void dnum(char *b, int max, u32 v) { char t[16]; utoa(v, t, 10); dcat(b, max, t); }
++static void dhex(char *b, int max, u32 v) { char t[16]; utoa(v, t, 16); dcat(b, max, t); }
+ static int  api_net_detail(char *buf, int max)
+ {
+     if (!buf || max < 16) return -1;
+     buf[0] = 0;
+     netif_t *n = net_active();
+     if (!n || !n->present) return -1;
+-    char mac[20];
++    char mac[20], ip[16], mask[16], gw[16], dns[16];
+     dcat(buf, max, n->link ? "link: carrier detected" : "link: NO carrier (no cable signal)");
+     if (n->link && n->speed_mbps) { dcat(buf, max, ", "); dnum(buf, max, n->speed_mbps); dcat(buf, max, " Mb/s"); }
+     dcat(buf, max, "\nMAC ");
+     net_fmt_mac(n->mac, mac);
+     dcat(buf, max, mac);
+-    dcat(buf, max, "\npackets sent ");
+-    dnum(buf, max, n->tx_packets);
+-    dcat(buf, max, " (card took "); dnum(buf, max, n->tx_ok);
+-    dcat(buf, max, "), received "); dnum(buf, max, n->rx_packets);
+-    if (n->note[0]) { dcat(buf, max, "\n"); dcat(buf, max, n->note); }
++    net_fmt_ip(n->ip, ip); net_fmt_ip(n->mask, mask);
++    net_fmt_ip(n->gw, gw); net_fmt_ip(n->dns, dns);
++    dcat(buf, max, "\nIP "); dcat(buf, max, ip);
++    dcat(buf, max, ", mask "); dcat(buf, max, mask);
++    dcat(buf, max, "\nGW "); dcat(buf, max, gw);
++    dcat(buf, max, ", DNS "); dcat(buf, max, dns);
++
++    dcat(buf, max, "\nTX "); dnum(buf, max, n->tx_packets);
++    dcat(buf, max, " (ok "); dnum(buf, max, n->tx_ok);
++    dcat(buf, max, ", failed "); dnum(buf, max, n->tx_fail);
++    dcat(buf, max, "), RX "); dnum(buf, max, n->rx_packets);
++    dcat(buf, max, "\nRX: ARP "); dnum(buf, max, n->rx_arp);
++    dcat(buf, max, ", IPv4 "); dnum(buf, max, n->rx_ipv4);
++    dcat(buf, max, ", DHCP "); dnum(buf, max, n->rx_dhcp);
++
++    dcat(buf, max, "\nDHCP offers "); dnum(buf, max, n->dhcp_offers);
++    dcat(buf, max, ", ACKs "); dnum(buf, max, n->dhcp_acks);
++    dcat(buf, max, "; address ");
++    dcat(buf, max, n->ip_source == 1 ? "DHCP" :
++                   n->ip_source == 2 ? "passive /24" :
++                   n->ip_source == 3 ? "manual" : "none");
++
++    if (n->chip) { dcat(buf, max, "\nchip 0x"); dhex(buf, max, n->chip); }
++    if (n->note[0]) { dcat(buf, max, n->chip ? " " : "\n"); dcat(buf, max, n->note); }
++    if (n->hw_resets) { dcat(buf, max, ", resets "); dnum(buf, max, n->hw_resets); }
+     return 0;
+ }
+ 
+@@ -512,7 +538,8 @@
+     api_blit_rect, api_glyph_rows,
+     api_win_spawn, api_win_info, api_win_dirty, api_win_input, api_win_key,
+     api_win_close, api_win_cursor,
+-    api_net_detail
++    api_net_detail,
++    api_net_start, api_net_poll, api_net_test_info
+ };
+ 
+ /* ------------------------------------------------------------- loader -- */
+--- a/kernel/shell.c
++++ b/kernel/shell.c
+@@ -272,7 +272,7 @@
+         putc('\n');
+ 
+         if (!n->ip) {
+-            puts("      no address -- `dhcp` asks the router for one\n");
++            puts("      no address -- `ip auto` tries DHCP and local traffic\n");
+             continue;
+         }
+         net_fmt_ip(n->ip, a);   kprintf("      ip %s", a);
+@@ -285,32 +285,51 @@
+     putc('\n');
+ }
+ 
++static void net_auto_error(int r)
++{
++    if (r == -2)
++        puts("  no carrier: check the cable and the router/switch port\n");
++    else if (r == -3)
++        puts("  no DHCP lease and no private gateway learned from ARP/IPv4\n");
++    else if (r == -4)
++        puts("  gateway learned, but no free local address was confirmed\n");
++    else
++        puts("  no network card, or automatic configuration failed\n");
++    puts("  `net diag` shows the card; `ip ...` sets an address manually\n");
++}
++
+ static void cmd_dhcp(void)
+ {
+     netif_t *n = net_active();
+     if (!n || !n->present) { puts("\n  no network card\n\n"); return; }
+ 
+     puts("\n  asking the router for an address...\n");
+-    if (net_dhcp(n) < 0) {
++    int r = net_dhcp(n);
++    if (r < 0) {
+         con_setcolor(YELLOW, BLACK);
+-        puts("  nobody answered.\n");
++        puts(r == -2 ? "  no carrier detected.\n" : "  DHCP did not complete.\n");
+         con_setcolor(LGREY, BLACK);
+-        kprintf("\n  the card tried %u packet%s, %u actually left, "
+-                "and %u came back.\n",
+-                n->tx_packets, n->tx_packets == 1 ? "" : "s",
+-                n->tx_ok, n->rx_packets);
+-        if (!n->tx_ok)
+-            puts("  nothing left the card at all -- check the cable, and\n"
+-                 "  the link light on the socket it sits in.\n");
++        kprintf("\n  TX %u tried, %u completed, %u failed; RX %u frames.\n",
++                n->tx_packets, n->tx_ok, n->tx_fail, n->rx_packets);
++        kprintf("  RX: ARP %u, IPv4 %u, DHCP %u; offers %u, ACKs %u.\n",
++                n->rx_arp, n->rx_ipv4, n->rx_dhcp,
++                n->dhcp_offers, n->dhcp_acks);
++        if (n->hw_resets)
++            kprintf("  the driver recovered a stuck transmitter %u time%s.\n",
++                    n->hw_resets, n->hw_resets == 1 ? "" : "s");
++        if (r == -2)
++            puts("  link is down; check the cable and router/switch port.\n");
++        else if (!n->tx_ok)
++            puts("  no transmission completed. This is a driver/TX problem,\n"
++                 "  not proof of a bad cable; `net diag` shows chip state.\n");
+         else if (!n->rx_packets)
+-            puts("  packets left but nothing came back -- the router replies\n"
+-                 "  to an address this card is not listening on, or the\n"
+-                 "  reply does not arrive. `net diag` prints the address.\n");
++            puts("  TX completed but no frames arrived. Check RX and VLAN/\n"
++                 "  router filtering; carrier alone does not prove traffic.\n");
++        else if (!n->dhcp_offers)
++            puts("  traffic arrived, but no DHCP offer did. `ip auto` also\n"
++                 "  tries to learn a private gateway from ARP/IPv4 traffic.\n");
+         else
+-            puts("  traffic both ways, but no address -- this router does\n"
+-                 "  not hand addresses to machines it does not know.\n"
+-                 "\n  no problem. type:\n\n     ip auto\n\n"
+-                 "  and I will read the network off the cable myself.\n");
++            puts("  a DHCP offer arrived, but no ACK completed the lease.\n");
+         putc('\n');
+         return;
+     }
+@@ -416,17 +435,23 @@
+         return;
+     }
+ 
+-    /* `ip auto`: read an address off the cable. No router needed. */
++    /* DHCP first; without a lease, only observed private ARP/IPv4 traffic
++     * may justify a passive /24 configuration. Never invent a gateway. */
+     if (!strcmp(argv[1], "auto")) {
+-        if (net_autonet(n) == 0) {
++        int r = net_autonet(n);
++        if (r == 0) {
+             char a[16], m[16], g[16], d[16];
+             net_fmt_ip(n->ip, a);   net_fmt_ip(n->mask, m);
+             net_fmt_ip(n->gw, g);   net_fmt_ip(n->dns, d);
+             kprintf("\n  ip      %s\n  netmask %s\n  gateway %s\n"
+-                    "  dns     %s\n\n", a, m, g, d);
++                    "  dns     %s\n  source  %s\n\n", a, m, g, d,
++                    n->ip_source == 1 ? "DHCP" : "passive /24");
+             puts("  try it:  web example.com\n\n");
+-        } else
++        } else {
++            putc('\n');
++            net_auto_error(r);
+             putc('\n');
++        }
+         return;
+     }
+ 
+@@ -441,6 +466,7 @@
+     n->mask = mask;
+     n->gw   = gw;
+     n->dns  = dns;
++    n->ip_source = 3;
+ 
+     char a[16], m[16], g[16];
+     net_fmt_ip(ip, a); net_fmt_ip(mask, m); net_fmt_ip(gw, g);
+@@ -453,8 +479,11 @@
+ static void cmd_ping(int argc, char **argv)
+ {
+     if (argc < 2) { puts("\n  ping <address or name> [count]\n\n"); return; }
+-    if (net_need_ip() < 0) {
+-        puts("\n  no network card, or no address. run `ip auto` first\n\n");
++    int up = net_need_ip();
++    if (up < 0) {
++        putc('\n');
++        net_auto_error(up);
++        putc('\n');
+         return;
+     }
+ 
+@@ -529,8 +558,11 @@
+              "  wget http://example.com/tetris.pico\n\n");
+         return;
+     }
+-    if (net_need_ip() < 0) {
+-        puts("\n  no network card, or no address came back\n\n");
++    int up = net_need_ip();
++    if (up < 0) {
++        putc('\n');
++        net_auto_error(up);
++        putc('\n');
+         return;
+     }
+ 
+@@ -923,7 +955,7 @@
+     "  net diag           what the card itself reports\n"
+     "  net ne2000 0x300   look for an isa ne2000 at that address\n"
+     "  dhcp               ask the router for an address\n"
+-    "  ip auto            find the network without a router\n"
++    "  ip auto            get an address (DHCP, then passive fallback)\n"
+     "  ip <a> <m> <g> <d> set the address by hand\n"
+     "  ping <name/ip>     is it there?\n"
+     "  wget <url> [file]  fetch it onto the RAM disk\n"
+--- a/net/net.c
++++ b/net/net.c
+@@ -1,8 +1,8 @@
+ /* net.c -- the network stack: ethernet, ARP, IPv4, ICMP, UDP, DHCP, DNS,
+  * TCP and a small HTTP client.
+  *
+- * PicoOS 2.1 shipped without this directory (stubs/net_stub.c stood in for
+- * it), so every command that said "network" said "no network card". This is
++ * The original baseline shipped without this directory (a network stub
++ * answered every command with "no network card"). This is
+  * the real thing, written to stay small:
+  *
+  *   - one receive path: net_pump() polls the card and feeds net_rx();
+@@ -59,6 +59,10 @@
+ static void (*tap_fn)(const u8 *, u32);
+ static int tap_left;
+ 
++/* Passive network discovery is active only while net_autonet() runs. */
++static void auto_watch_arp(netif_t *n, const u8 *arp, u32 len);
++static void auto_watch_ip(netif_t *n, u32 src, const u8 *src_mac);
++
+ netif_t *net_register(const char *name, pci_dev_t *pci, u32 io, volatile u32 *mmio)
+ {
+     if (nnic >= NET_MAX_NIC) return NULL;
+@@ -170,6 +174,7 @@
+     tx_lock = 0;
+     n->tx_packets++;
+     if (r >= 0) n->tx_ok++;
++    else n->tx_fail++;
+     return r;
+ }
+ 
+@@ -295,10 +300,11 @@
+ 
+ static void udp_input(netif_t *n, u32 src, u32 dst, const u8 *p, u32 len)
+ {
+-    (void)n; (void)dst;
++    (void)dst;
+     if (len < 8) return;
+-    u16 dport = get16(p + 2), ulen = get16(p + 4);
++    u16 sport = get16(p), dport = get16(p + 2), ulen = get16(p + 4);
+     if (ulen < 8 || ulen > len) return;
++    if (sport == 67 && dport == 68) n->rx_dhcp++;
+     for (int i = 0; i < 2; i++) {
+         if (udp_slot[i].port != dport || udp_slot[i].have) continue;
+         u32 l = ulen - 8u;
+@@ -353,6 +359,9 @@
+     if (server) { *o++ = 54; *o++ = 4; put32(o, server); o += 4; }
+     *o++ = 55; *o++ = 4; *o++ = 1; *o++ = 3; *o++ = 6; *o++ = 15;
+     *o++ = 255;
++    /* BOOTP compatibility: some relays and routers silently discard short
++     * DHCP frames.  Zero padding after the end option is explicitly legal. */
++    while ((u32)(o - b) < 300) *o++ = 0;
+     return (int)(o - b);
+ }
+ 
+@@ -383,8 +392,9 @@
+ int net_dhcp(netif_t *n)
+ {
+     if (!n || !n->present) return -1;
+-    n->ip = 0; n->mask = 0; n->gw = 0; n->dns = 0;
+-    net_wait_link(n, 5000);
++    n->ip = 0; n->mask = 0; n->gw = 0; n->dns = 0; n->ip_source = 0;
++    n->dhcp_offers = 0; n->dhcp_acks = 0;
++    if (!net_wait_link(n, 5000)) return -2;
+     int slot = udp_listen(68);
+     if (slot < 0) return -1;
+     xid_seed ^= (n->mac[5] << 8) ^ n->mac[4];
+@@ -404,7 +414,7 @@
+             if (udp_wait(slot, 100) < 0) continue;
+             int t = dhcp_parse(udp_slot[slot].buf, udp_slot[slot].len, xid, &yi, &mask, &gw, &dns, &srv);
+             udp_slot[slot].have = 0;
+-            if (t == 2) got = 1;
++            if (t == 2) { n->dhcp_offers++; got = 1; }
+         }
+         if (!got) continue;
+ 
+@@ -421,6 +431,8 @@
+                 n->mask = am ? am : 0xFFFFFF00u;
+                 n->gw = ag;
+                 n->dns = ad ? ad : ag;
++                n->ip_source = 1;
++                n->dhcp_acks++;
+                 result = 0;
+                 break;
+             }
+@@ -431,14 +443,261 @@
+     return result;
+ }
+ 
+-int net_autonet(netif_t *n) { return net_dhcp(n); }
++/* ------------------------------------------------ passive auto config --
++ *
++ * Some routers do not answer DHCP even though ordinary IPv4 traffic is
++ * visible.  In that case, and only in that case, learn a private gateway
++ * from genuine ARP-request evidence, probe a candidate address and use a
++ * conservative /24.  IPv4-only peers are never promoted to gateways.
++ */
++#define AUTO_PEERS 16
++
++typedef struct {
++    u32 ip;
++    u8 mac[6];
++    u16 arp_requests, arp_replies, ip_packets;
++    u32 targets[4];
++    u8 target_count;
++} auto_peer_t;
++
++static struct {
++    netif_t *n;
++    int active, count;
++    auto_peer_t peers[AUTO_PEERS];
++} auto_obs;
++
++static int auto_private(u32 ip)
++{
++    u32 a = ip >> 24, b = (ip >> 16) & 255;
++    if (!(ip & 255) || (ip & 255) == 255) return 0;
++    return a == 10 || (a == 172 && b >= 16 && b <= 31) ||
++           (a == 192 && b == 168);
++}
++
++static auto_peer_t *auto_peer(netif_t *n, u32 ip, const u8 *mac)
++{
++    if (!auto_obs.active || auto_obs.n != n || !auto_private(ip)) return NULL;
++    int i;
++    for (i = 0; i < auto_obs.count; i++) if (auto_obs.peers[i].ip == ip) break;
++    if (i == auto_obs.count) {
++        if (auto_obs.count == AUTO_PEERS) return NULL;
++        memset(&auto_obs.peers[i], 0, sizeof auto_obs.peers[i]);
++        auto_obs.peers[i].ip = ip;
++        auto_obs.count++;
++    }
++    memcpy(auto_obs.peers[i].mac, mac, 6);
++    return &auto_obs.peers[i];
++}
++
++static void auto_watch_arp(netif_t *n, const u8 *a, u32 len)
++{
++    if (len < 28) return;
++    u16 op = get16(a + 6);
++    u32 sip = get32(a + 14), tip = get32(a + 24);
++    auto_peer_t *p = auto_peer(n, sip, a + 8);
++    if (!p) return;
++    if (op == 1) p->arp_requests++;
++    else if (op == 2) p->arp_replies++;
++    if (op != 1 || tip == sip || !auto_private(tip)) return;
++    for (int i = 0; i < p->target_count; i++) if (p->targets[i] == tip) return;
++    if (p->target_count < 4) p->targets[p->target_count++] = tip;
++}
++
++static void auto_watch_ip(netif_t *n, u32 src, const u8 *src_mac)
++{
++    auto_peer_t *p = auto_peer(n, src, src_mac);
++    if (p) p->ip_packets++;
++}
++
++static auto_peer_t *auto_gateway(void)
++{
++    auto_peer_t *best = NULL;
++    u32 best_score = 0;
++    for (int i = 0; i < auto_obs.count; i++) {
++        auto_peer_t *p = &auto_obs.peers[i];
++        /* Ordinary IPv4 packets prove only that a peer exists, not that it
++         * routes anything.  Require actual ARP requests seeking at least one
++         * other private host before considering this peer as a gateway. */
++        if (!p->arp_requests || !p->target_count) continue;
++        u32 score = 1u + 4u * p->arp_requests + p->arp_replies +
++                    p->ip_packets + 3u * p->target_count;
++        if ((p->ip & 255) == 1) score += 40;       /* usual home gateway */
++        if (!best || score > best_score) { best = p; best_score = score; }
++    }
++    return best;
++}
++
++static int auto_seen(u32 ip)
++{
++    for (int i = 0; i < auto_obs.count; i++)
++        if (auto_obs.peers[i].ip == ip) return 1;
++    return 0;
++}
++
++/* RFC 5227-style probe: sender address 0.0.0.0, so we do not claim the
++ * candidate before two unanswered requests. */
++static int auto_address_free(netif_t *n, u32 ip)
++{
++    u8 mac[6];
++    static const u8 zero[6] = { 0 };
++    if (auto_seen(ip) || arp_find(ip, mac) == 0) return 0;
++    for (int attempt = 0; attempt < 2; attempt++) {
++        arp_send(n, 1, bcast, ip, zero);
++        u32 t0 = timer_ms();
++        while ((u32)(timer_ms() - t0) < 180) {
++            net_pump(0);
++            if (arp_find(ip, mac) == 0) return 0;
++            task_yield();
++        }
++    }
++    return 1;
++}
++
++static u32 auto_pick_address(netif_t *n, u32 gw)
++{
++    u32 base = gw & 0xFFFFFF00u;
++    u32 start = 100u + ((u32)n->mac[4] * 29u + n->mac[5]) % 100u;
++    for (int i = 0; i < 24; i++) {
++        u32 host = 100u + (start - 100u + (u32)i) % 100u;
++        u32 ip = base | host;
++        if (ip != gw && auto_address_free(n, ip)) return ip;
++    }
++    return 0;
++}
++
++int net_autonet(netif_t *n)
++{
++    if (!n || !n->present) return -1;
++    memset(&auto_obs, 0, sizeof auto_obs);
++    auto_obs.n = n;
++    auto_obs.active = 1;
++
++    int r = net_dhcp(n);
++    if (r == 0 || r == -2) { auto_obs.active = 0; auto_obs.n = NULL; return r; }
++
++    /* Traffic received during DHCP is already included.  Listen a little
++     * longer only when needed; no gateway means no automatic static lease. */
++    u32 wait = auto_obs.count ? 1000 : 5000;
++    u32 t0 = timer_ms();
++    while ((u32)(timer_ms() - t0) < wait) { net_pump(0); net_delay(50); }
++
++    auto_peer_t *p = auto_gateway();
++    if (!p) { auto_obs.active = 0; auto_obs.n = NULL; return -3; }
++    u32 gw = p->ip;
++    u8 gmac[6];
++    memcpy(gmac, p->mac, 6);
++
++    u32 ip = auto_pick_address(n, gw);
++    auto_obs.active = 0;
++    auto_obs.n = NULL;
++    if (!ip) return -4;
++
++    n->ip = ip;
++    n->mask = 0xFFFFFF00u;
++    n->gw = gw;
++    n->dns = gw;
++    n->ip_source = 2;
++    memcpy(n->gmac, gmac, 6);
++    arp_learn(gw, gmac);
++    return 0;
++}
+ 
+ int net_need_ip(void)
+ {
+     netif_t *n = net_active();
+     if (!n || !n->present) return -1;
+     if (n->ip) return 0;
+-    return net_dhcp(n) == 0 ? 0 : -1;
++    return net_autonet(n);
++}
++
++/* One optional background job for the graphical Network window.  The old
++ * synchronous net_need_ip()/net_dhcp() API remains intact for apps and the
++ * shell.  A completed worker is reaped only after task_done() confirms that
++ * its stack is no longer live; polling never frees a running task. */
++#define NET_JOB_IDLE 0
++#define NET_JOB_RUNNING 1
++#define NET_JOB_DONE 2
++static volatile int net_job_state;
++static volatile int net_job_result;
++static int net_job_pid;
++static int net_job_have_test;
++static char net_job_url[160];
++static char net_job_status[64];
++static u32 net_job_got, net_job_ms;
++static char net_job_page[2048];
++
++static void net_job_main(void *arg)
++{
++    (void)arg;
++    int r = net_need_ip();
++    if (r == 0 && net_job_url[0]) {
++        u32 t0 = timer_ms();
++        net_job_got = 0;
++        net_job_status[0] = 0;
++        r = net_http_fetch(net_job_url, net_job_page, sizeof net_job_page,
++                           &net_job_got, net_job_status, sizeof net_job_status);
++        net_job_ms = timer_ms() - t0;
++        if (r == -2) {
++            /* A numeric TCP probe needs no resolver.  Its result makes the
++             * next screenshot useful even when every DNS attempt failed. */
++            int fd = tcp_open(net_ip("1.1.1.1"), 80, 3000);
++            if (fd >= 0) {
++                tcp_close(fd);
++                strcpy(net_job_status, "Numeric IP works; only name resolution fails.");
++            } else {
++                strcpy(net_job_status, "Numeric IP also fails; this is not DNS-only.");
++            }
++        }
++        net_job_have_test = 1;
++    }
++    net_job_result = r;
++    __asm__ volatile("" ::: "memory");
++    net_job_state = NET_JOB_DONE;
++}
++
++int net_job_start(const char *url)
++{
++    if (net_job_state != NET_JOB_IDLE) return 1;
++    netif_t *n = net_active();
++    if (!n || !n->present) return -1;
++    if (!url && n->ip) return 0;             /* already configured */
++    if (url && strlen(url) >= sizeof net_job_url) return -1;
++
++    net_job_url[0] = 0;
++    if (url) strcpy(net_job_url, url);
++    net_job_status[0] = 0;
++    net_job_got = net_job_ms = 0;
++    net_job_have_test = 0;
++    net_job_result = 0;
++    net_job_state = NET_JOB_RUNNING;
++    int pid = task_create("netjob", net_job_main, NULL, NULL, NULL, 0);
++    if (pid < 0) {
++        net_job_state = NET_JOB_IDLE;
++        return pid;
++    }
++    net_job_pid = pid;
++    return 1;
++}
++
++int net_job_poll(void)
++{
++    if (net_job_state == NET_JOB_IDLE) return -1;
++    if (net_job_state == NET_JOB_RUNNING || !task_done(net_job_pid)) return 1;
++    task_reap(net_job_pid);
++    int r = net_job_result;
++    net_job_pid = 0;
++    net_job_state = NET_JOB_IDLE;
++    return r;
++}
++
++int net_job_test_info(u32 *got, u32 *ms, char *status, int max)
++{
++    if (!net_job_have_test || !status || max <= 0) return -1;
++    if (got) *got = net_job_got;
++    if (ms) *ms = net_job_ms;
++    strncpy(status, net_job_status, (size_t)max);
++    status[max - 1] = 0;
++    return 0;
+ }
+ 
+ /* ----------------------------------------------------------------- dns -- */
+@@ -446,6 +705,82 @@
+ static struct { char name[64]; u32 ip; } dns_cache[4];
+ static int dns_next;
+ 
++/* Return the byte after a possibly compressed DNS name.  There is no need
++ * to follow the pointer when merely walking records; treating the two-byte
++ * pointer as a unit also avoids the old question-skip miscount. */
++static int dns_name_end(const u8 *r, u32 len, u32 at, u32 *end)
++{
++    while (at < len) {
++        u8 l = r[at];
++        if ((l & 0xC0) == 0xC0) {
++            if (at + 1 >= len) return -1;
++            *end = at + 2;
++            return 0;
++        }
++        if (l & 0xC0) return -1;
++        at++;
++        if (!l) { *end = at; return 0; }
++        if (at + l > len) return -1;
++        at += l;
++    }
++    return -1;
++}
++
++/* 0 = A record found, -1 = valid reply without a usable A record,
++ * -2 = unrelated/malformed datagram (keep waiting), -3 = DNS error RCODE. */
++static int dns_answer(const u8 *r, u32 len, u16 id, u32 *out)
++{
++    if (len < 12 || get16(r) != id || !(r[2] & 0x80)) return -2;
++    if (r[3] & 15) return -3;
++    if (r[2] & 0x04) return -1;                    /* truncated: no TCP fallback */
++
++    u32 at = 12;
++    for (u32 q = get16(r + 4); q > 0; q--) {
++        u32 end;
++        if (dns_name_end(r, len, at, &end) < 0 || end + 4 > len) return -2;
++        at = end + 4;
++    }
++    for (u32 an = get16(r + 6); an > 0; an--) {
++        u32 end;
++        if (dns_name_end(r, len, at, &end) < 0 || end + 10 > len) return -2;
++        at = end;
++        u16 type = get16(r + at), cls = get16(r + at + 2), rdl = get16(r + at + 8);
++        at += 10;
++        if (at + rdl > len) return -2;
++        if (type == 1 && cls == 1 && rdl == 4) {
++            *out = get32(r + at);
++            return 0;
++        }
++        at += rdl;
++    }
++    return -1;
++}
++
++static int dns_query(netif_t *n, u32 server, u16 sport, int slot,
++                     const u8 *q, u32 qlen, u16 id, u32 *out, u32 timeout_ms)
++{
++    for (int attempt = 0; attempt < 3; attempt++) {
++        udp_slot[slot].have = 0;
++        /* In particular, do not hide an ARP/routing failure behind four
++         * seconds of waiting for a packet that was never transmitted. */
++        if (udp_send(n, server, sport, 53, q, qlen, 0) < 0) return -4;
++        u32 t0 = timer_ms();
++        u32 each = timeout_ms / 3 + 1;
++        while ((u32)(timer_ms() - t0) < each) {
++            if (udp_wait(slot, 50) < 0) continue;
++            const u8 *r = udp_slot[slot].buf;
++            u32 rl = udp_slot[slot].len;
++            u32 answer = 0;
++            udp_slot[slot].have = 0;
++            int pr = dns_answer(r, rl, id, &answer);
++            if (pr == -2) continue;
++            if (pr == 0) { *out = answer; return 0; }
++            return pr;                              /* RCODE or no usable A */
++        }
++    }
++    return -1;
++}
++
+ int net_dns(const char *name, u32 *out, u32 timeout_ms)
+ {
+     u32 v = net_ip(name);
+@@ -456,8 +791,6 @@
+ 
+     netif_t *n = net_active();
+     if (!n || !n->ip) return -1;
+-    u32 server = n->dns ? n->dns : n->gw;
+-    if (!server) return -1;
+ 
+     u8 q[128];
+     u16 id = (u16)rnd();
+@@ -478,42 +811,30 @@
+     q[o++] = 0;
+     put16(q + o, 1); put16(q + o + 2, 1); o += 4;
+ 
++    /* Keep the configured resolver first.  Only when it cannot supply a
++     * usable answer, try the well-known public resolvers within the SAME
++     * total timeout.  IP, gateway and the DHCP-provided DNS value are not
++     * rewritten.  A definite NXDOMAIN is not retried elsewhere. */
++    u32 servers[3];
++    int ns = 0;
++    u32 configured = n->dns ? n->dns : n->gw;
++    if (configured) servers[ns++] = configured;
++    u32 public1 = net_ip("1.1.1.1"), public2 = net_ip("8.8.8.8");
++    if (configured != public1) servers[ns++] = public1;
++    if (configured != public2) servers[ns++] = public2;
++
+     int slot = udp_listen(sport);
+     if (slot < 0) return -1;
+     int rc = -1;
+-    for (int attempt = 0; attempt < 3 && rc < 0; attempt++) {
+-        udp_slot[slot].have = 0;
+-        udp_send(n, server, sport, 53, q, o, 0);
+-        u32 t0 = timer_ms();
+-        u32 each = timeout_ms / 3 + 1;
+-        while (rc < 0 && (u32)(timer_ms() - t0) < each) {
+-            if (udp_wait(slot, 50) < 0) continue;
+-            const u8 *r = udp_slot[slot].buf;
+-            u32 rl = udp_slot[slot].len;
+-            udp_slot[slot].have = 0;
+-            if (rl < 12 || get16(r) != id || !(r[2] & 0x80)) continue;
+-            if ((r[3] & 15) != 0) { rc = -3; break; }          /* name does not exist */
+-            u32 an = get16(r + 6), i = 12;
+-            for (u32 k = get16(r + 4); k > 0 && i < rl; k--) {        /* skip the question */
+-                while (i < rl && r[i]) { if ((r[i] & 0xC0) == 0xC0) { i++; break; } i += 1u + r[i]; }
+-                i += 1 + 4;
+-            }
+-            for (; an > 0 && i + 10 <= rl; an--) {
+-                while (i < rl && r[i]) { if ((r[i] & 0xC0) == 0xC0) { i++; break; } i += 1u + r[i]; }
+-                i++;
+-                if (i + 10 > rl) break;
+-                u16 type = get16(r + i), rdl = get16(r + i + 8);
+-                i += 10;
+-                if (i + rdl > rl) break;
+-                if (type == 1 && rdl == 4) {
+-                    *out = get32(r + i);
+-                    rc = 0;
+-                    break;
+-                }
+-                i += rdl;
+-            }
+-        }
+-        if (rc == -3) break;
++    u32 started = timer_ms();
++    for (int i = 0; i < ns; i++) {
++        u32 elapsed = timer_ms() - started;
++        if (elapsed >= timeout_ms) break;
++        u32 left = timeout_ms - elapsed;
++        u32 budget = i == 0 ? (left + 1) / 2 : left / (u32)(ns - i);
++        if (!budget) budget = 1;
++        rc = dns_query(n, servers[i], sport, slot, q, o, id, out, budget);
++        if (rc == 0 || rc == -3) break;
+     }
+     udp_unlisten(slot);
+     if (rc == 0) {
+@@ -556,6 +877,29 @@
+ static u32 rx_used(tcp_t *t) { return t->rx_head - t->rx_tail; }
+ static u32 rx_free(tcp_t *t) { return NET_TCP_BUF - rx_used(t); }
+ 
++/* Copy at most two contiguous spans instead of running one byte at a time
++   around the ring.  NET_TCP_BUF is a power of two, so the mask also handles
++   the unsigned head/tail counters wrapping after a long-lived connection. */
++static void rx_write(tcp_t *t, const u8 *data, u32 n)
++{
++    u32 pos = t->rx_head & (NET_TCP_BUF - 1);
++    u32 first = NET_TCP_BUF - pos;
++    if (first > n) first = n;
++    memcpy(t->rx + pos, data, first);
++    if (n > first) memcpy(t->rx, data + first, n - first);
++    t->rx_head += n;
++}
++
++static void rx_read(tcp_t *t, u8 *out, u32 n)
++{
++    u32 pos = t->rx_tail & (NET_TCP_BUF - 1);
++    u32 first = NET_TCP_BUF - pos;
++    if (first > n) first = n;
++    memcpy(out, t->rx + pos, first);
++    if (n > first) memcpy(out + first, t->rx, n - first);
++    t->rx_tail += n;
++}
++
+ static void tcp_send_seg(netif_t *n, tcp_t *t, u32 seq, u8 flags, const u8 *data, u32 len)
+ {
+     u8 s[NET_MTU];
+@@ -630,8 +974,7 @@
+         if (seq == t->rcv_nxt) {
+             u32 room = rx_free(t);
+             u32 take = dlen < room ? dlen : room;
+-            for (u32 i = 0; i < take; i++) t->rx[(t->rx_head + i) & (NET_TCP_BUF - 1)] = data[i];
+-            t->rx_head += take;
++            rx_write(t, data, take);
+             t->rcv_nxt += take;
+             if (take < dlen) fl &= (u8)~F_FIN;      /* the FIN comes after bytes we dropped */
+         }
+@@ -732,8 +1075,7 @@
+     u32 before = rx_free(t);
+     u32 take = rx_used(t);
+     if (take > max) take = max;
+-    for (u32 i = 0; i < take; i++) out[i] = t->rx[(t->rx_tail + i) & (NET_TCP_BUF - 1)];
+-    t->rx_tail += take;
++    rx_read(t, out, take);
+     if (before < 2920 && rx_free(t) >= 2920) tcp_send_seg(n, t, t->snd_nxt, F_ACK, 0, 0);   /* window update */
+     return (int)take;
+ }
+@@ -780,7 +1122,9 @@
+     u32 pl = len - 14;
+ 
+     if (type == 0x0806) {                                   /* arp */
++        n->rx_arp++;
+         if (pl < 28 || get16(p) != 1 || get16(p + 2) != 0x0800) return;
++        auto_watch_arp(n, p, pl);
+         u16 op = get16(p + 6);
+         u32 sip = get32(p + 14), tip = get32(p + 24);
+         arp_learn(sip, p + 8);
+@@ -789,6 +1133,7 @@
+         return;
+     }
+     if (type != 0x0800 || pl < 20) return;
++    n->rx_ipv4++;
+     if ((p[0] >> 4) != 4) return;
+     u32 ihl = (u32)(p[0] & 15) * 4;
+     u32 tot = get16(p + 2);
+@@ -796,6 +1141,7 @@
+     if (csum(p, ihl) != 0) return;
+     if (get16(p + 6) & 0x3FFF) return;                      /* fragment: not supported */
+     u32 src = get32(p + 12), dst = get32(p + 16);
++    auto_watch_ip(n, src, f + 6);
+     int mine = dst == n->ip || dst == 0xFFFFFFFFu ||
+                (n->ip && n->mask && dst == (n->ip | ~n->mask));
+     if (!mine && !(n->ip == 0 && p[9] == 17)) return;
+@@ -920,22 +1266,44 @@
+ }
+ static void c_close(int fd, int tls) { if (tls) tls_close(); tcp_close(fd); }
+ 
+-/* read until we have a whole header block; leaves body bytes in `extra` */
+-static int read_header(int fd, int tls, char *h, int hmax, int *hlen, u8 *extra, u32 *elen)
++/* A small response buffer avoids a network wait and scheduler yield for
++   every header byte.  Bytes after the header stay here for the body. */
++typedef struct {
++    int fd, tls;
++    u8 data[1024];
++    u32 pos, len;
++} response_reader;
++
++static int response_read(response_reader *r, u8 *out, u32 max, u32 timeout_ms)
++{
++    if (!max) return 0;
++    if (r->pos == r->len) {
++        int n = c_read(r->fd, r->tls, r->data, sizeof r->data, timeout_ms);
++        if (n <= 0) return n;
++        r->pos = 0;
++        r->len = (u32)n;
++    }
++    u32 take = r->len - r->pos;
++    if (take > max) take = max;
++    memcpy(out, r->data + r->pos, take);
++    r->pos += take;
++    return (int)take;
++}
++
++/* Read a complete header block while preserving any bytes beyond it. */
++static int read_header(response_reader *r, char *h, int hmax, int *hlen)
+ {
+     int n = 0;
+     u32 t0 = timer_ms();
+     while (n < hmax - 1) {
+-        int r = c_read(fd, tls, (u8 *)h + n, 1, 8000);
+-        if (r <= 0) return -1;
+-        n += r;
++        int got = response_read(r, (u8 *)h + n, 1, 8000);
++        if (got <= 0) return -1;
++        n += got;
+         h[n] = 0;
+         if (n >= 4 && h[n - 4] == '\r' && h[n - 3] == '\n' && h[n - 2] == '\r' && h[n - 1] == '\n') break;
+         if ((u32)(timer_ms() - t0) > 15000) return -1;
+     }
+     *hlen = n;
+-    *elen = 0;
+-    (void)extra;
+     return n >= 4 ? 0 : -1;
+ }
+ 
+@@ -972,9 +1340,11 @@
+     app(req, &at, sizeof req, "\r\nUser-Agent: PicoOS/2.2\r\nAccept: */*\r\nConnection: close\r\n\r\n");
+     if (c_write(fd, tls, (const u8 *)req, (u32)at, 5000) < 0) { c_close(fd, tls); return -4; }
+ 
++    response_reader reader;
++    reader.fd = fd; reader.tls = tls; reader.pos = 0; reader.len = 0;
+     char hdr[1024];
+-    int hlen; u8 dummy[1]; u32 el;
+-    if (read_header(fd, tls, hdr, sizeof hdr, &hlen, dummy, &el) < 0) { c_close(fd, tls); return -1; }
++    int hlen;
++    if (read_header(&reader, hdr, sizeof hdr, &hlen) < 0) { c_close(fd, tls); return -1; }
+ 
+     /* status line */
+     int sl = 0;
+@@ -1005,9 +1375,13 @@
+     if (!chunked) {
+         for (;;) {
+             if (clen >= 0 && (long)total >= clen) break;
+-            int r = c_read(fd, tls, tmp, sizeof tmp, 8000);
++            int r = response_read(&reader, tmp, sizeof tmp, 8000);
+             if (r <= 0) break;
+-            for (int i = 0; i < r; i++) if (total + (u32)i < cap) buf[total + (u32)i] = (char)tmp[i];
++            if (total < cap) {
++                u32 keep = (u32)r;
++                if (keep > cap - total) keep = cap - total;
++                memcpy(buf + total, tmp, keep);
++            }
+             total += (u32)r;
+         }
+         if (total > cap) total = cap;
+@@ -1017,7 +1391,7 @@
+             char line[24]; int ll = 0;
+             for (;;) {
+                 u8 c;
+-                if (c_read(fd, tls, &c, 1, 8000) <= 0) goto done;
++                if (response_read(&reader, &c, 1, 8000) <= 0) goto done;
+                 if (c == '\n') break;
+                 if (c != '\r' && ll < 22) line[ll++] = (char)c;
+             }
+@@ -1033,13 +1407,18 @@
+             }
+             if (!sz) break;
+             while (sz) {
+-                int r = c_read(fd, tls, tmp, sz < sizeof tmp ? sz : sizeof tmp, 8000);
++                int r = response_read(&reader, tmp, sz < sizeof tmp ? sz : sizeof tmp, 8000);
+                 if (r <= 0) goto done;
+-                for (int i = 0; i < r; i++) if (total < cap) buf[total++] = (char)tmp[i];
++                if (total < cap) {
++                    u32 keep = (u32)r;
++                    if (keep > cap - total) keep = cap - total;
++                    memcpy(buf + total, tmp, keep);
++                    total += keep;
++                }
+                 sz -= (u32)r;
+             }
+-            u8 c; c_read(fd, tls, &c, 1, 3000);               /* CR */
+-            c_read(fd, tls, &c, 1, 3000);                      /* LF */
++            u8 c; response_read(&reader, &c, 1, 3000);               /* CR */
++            response_read(&reader, &c, 1, 3000);                      /* LF */
+         }
+     }
+ done:
+--- a/net/rtl8168.c
++++ b/net/rtl8168.c
+@@ -1,15 +1,19 @@
+ /* rtl8168.c -- Realtek RTL8168/8111/8411 gigabit (the common onboard chip on
+  * desktop and laptop boards). Descriptor rings, polled.
+  *
+- * Differences from the first version, all aimed at real machines:
++ * Real-hardware hardening:
+  *   - works through the memory window when the board gives no I/O ports;
+- *   - turns the PHY on and restarts auto-negotiation (some firmware leaves
+- *     it powered down or at 10 Mb/s);
+- *   - memory barriers around the descriptors, which the card reads by DMA;
+- *   - the chip revision and link state are kept for the Network window.
++ *   - turns the PHY on and restarts auto-negotiation;
++ *   - uses memory barriers around descriptors read by DMA;
++ *   - waits until the chip clears OWN after each transmission.  Merely
++ *     polling the queue is not proof that a frame left the card;
++ *   - resets and reprograms the rings after a stuck transmitter instead of
++ *     leaving all following packets queued behind the bad descriptor.
+  *
+- * Written from the datasheet and the public register layout; not yet run
+- * on every chip revision. If it stays silent the Network window says why. */
++ * Written from the datasheet and public register layout.  The recovery
++ * logic is host-tested with a register/ring simulation; actual RTL8168
++ * silicon still needs a test on the target machine.
++ */
+ 
+ #include "pico.h"
+ #include "net.h"
+@@ -17,6 +21,16 @@
+ #define NRX 16
+ #define NTX 8
+ #define BUFSZ 2048
++#define TX_TIMEOUT_MS 250
++
++/* RTL8168G / RTL8111G (MAC version 40).  ERI is an indirect register
++ * window; a write is complete only when ERIAR bit 31 clears. */
++#define TXCFG_AUTO_FIFO  0x00000080u
++#define RXCFG_EARLY_OFF  0x00000800u
++#define MISC_RXDV_GATED  0x00080000u
++#define ERIAR_FLAG       0x80000000u       /* also selects the write command */
++#define ERI_MASK_1111    0x0000f000u
++#define ERI_MASK_0001    0x00001000u
+ 
+ typedef struct { volatile u32 opts1, opts2, lo, hi; } desc_t;
+ typedef struct { u32 io; volatile u8 *mm; desc_t *rx, *tx; u8 *rxb, *txb; u32 rx_cur, tx_cur; } r8_t;
+@@ -35,7 +49,7 @@
+ static void wr16(r8_t *r, u32 o, u16 v) { if (r->mm) *(volatile u16 *)(r->mm + o) = v; else outw((u16)(r->io + o), v); }
+ static void wr32(r8_t *r, u32 o, u32 v) { if (r->mm) *(volatile u32 *)(r->mm + o) = v; else outl((u16)(r->io + o), v); }
+ 
+-/* PHY registers live behind PHYAR (0x60) */
++/* PHY registers live behind PHYAR (0x60). */
+ static u16 phy_read(r8_t *r, int reg)
+ {
+     wr32(r, 0x60, (u32)(reg & 31) << 16);
+@@ -46,6 +60,7 @@
+     }
+     return 0xFFFF;
+ }
++
+ static void phy_write(r8_t *r, int reg, u16 val)
+ {
+     wr32(r, 0x60, 0x80000000u | ((u32)(reg & 31) << 16) | val);
+@@ -55,24 +70,145 @@
+     }
+ }
+ 
++/* Write one ERI dword with a byte lane mask.  The bounded handshake is
++ * important: a broken or absent ERI window must never hang the desktop. */
++static int eri_write(r8_t *r, u32 addr, u32 mask, u32 value)
++{
++    wr32(r, 0x70, value);
++    wr32(r, 0x74, ERIAR_FLAG | mask | (addr & ~3u));
++    for (int i = 0; i < 100; i++) {
++        if (!(rd32(r, 0x74) & ERIAR_FLAG)) return 0;
++        net_delay(1);
++    }
++    return -1;
++}
++
++static void update_link(netif_t *n, r8_t *r)
++{
++    u8 ph = rd8(r, 0x6C);
++    n->link = (ph & 2) ? 1 : 0;
++    n->speed_mbps = (ph & 0x10) ? 1000 : (ph & 8) ? 100 : (ph & 4) ? 10 : 0;
++}
++
++static int chip_reset(r8_t *r)
++{
++    wr8(r, 0x37, 0x10);
++    u32 t0 = timer_ms();
++    while ((rd8(r, 0x37) & 0x10) && (u32)(timer_ms() - t0) < 300) task_yield();
++    return (rd8(r, 0x37) & 0x10) ? -1 : 0;
++}
++
++/* Program all state lost by a reset.  No memory is allocated here, so the
++ * same routine is safe for both first initialisation and TX recovery. */
++static void hw_start(netif_t *n, r8_t *r)
++{
++    r->rx_cur = 0;
++    r->tx_cur = 0;
++    for (int k = 0; k < NRX; k++) {
++        r->rx[k].lo = (u32)(r->rxb + k * BUFSZ);
++        r->rx[k].hi = 0;
++        r->rx[k].opts2 = 0;
++        r->rx[k].opts1 = OWN | (k == NRX - 1 ? EOR : 0) | 1536;
++    }
++    for (int k = 0; k < NTX; k++) {
++        r->tx[k].lo = r->tx[k].hi = r->tx[k].opts2 = 0;
++        r->tx[k].opts1 = (k == NTX - 1 ? EOR : 0);
++    }
++    BARRIER();
++
++    /* Read XID before writing TxConfig: both live at offset 0x40.  MAC
++     * version 40 is the RTL8168G/8111G reported as XID 0x4c000000. */
++    n->chip = rd32(r, 0x40) & 0x7CC00000u;
++    int is_8168g = n->chip == 0x4C000000u;
++    int g_eri_ok = 1;
++
++    wr8(r, 0x50, 0xC0);                                       /* unlock config */
++    wr16(r, 0xE0, (u16)((rd16(r, 0xE0) | 0x0008) & ~(0x0040 | 0x0020)));
++    wr16(r, 0xDA, 0x0600);                                    /* RxMaxSize */
++    wr8(r, 0xEC, is_8168g ? 0x27 : 0x3B);                     /* MaxTxPacketSize */
++    if (is_8168g) {
++        /* VER40 needs AUTO_FIFO for reliable DMA, RXDV gating disabled and
++         * RX_EARLY_OFF set.  The ERI values are the reference FIFO and pause
++         * thresholds used for this chip by Linux r8169 / Realtek r8168. */
++        wr32(r, 0xF0, rd32(r, 0xF0) & ~MISC_RXDV_GATED);
++        if (eri_write(r, 0xC8, ERI_MASK_1111, 0x00080002u) < 0) g_eri_ok = 0;
++        if (g_eri_ok && eri_write(r, 0xE8, ERI_MASK_1111, 0x00100006u) < 0) g_eri_ok = 0;
++        if (g_eri_ok && eri_write(r, 0xCC, ERI_MASK_0001, 0x00000038u) < 0) g_eri_ok = 0;
++        if (g_eri_ok && eri_write(r, 0xD0, ERI_MASK_0001, 0x00000048u) < 0) g_eri_ok = 0;
++    }
++    wr32(r, 0x20, (u32)r->tx); wr32(r, 0x24, 0);
++    wr32(r, 0xE4, (u32)r->rx); wr32(r, 0xE8, 0);
++    wr8(r, 0x37, 0x0C);                                       /* TX + RX enable */
++    wr32(r, 0x40, 0x03000700u | (is_8168g ? TXCFG_AUTO_FIFO : 0));
++    wr32(r, 0x44, 0x0000E70Eu | (is_8168g ? RXCFG_EARLY_OFF : 0));
++    wr16(r, 0x3C, 0);                                         /* polled */
++    wr16(r, 0x3E, 0xFFFF);
++    wr8(r, 0x50, 0x00);                                       /* lock config */
++
++    /* PHY: page 0, power up, advertise everything, restart negotiation. */
++    phy_write(r, 0x1F, 0);
++    u16 bmcr = phy_read(r, 0);
++    phy_write(r, 4, 0x01E1);
++    phy_write(r, 9, 0x0300);
++    phy_write(r, 0, (u16)((bmcr & ~0x0800) | 0x1200));
++    u16 bmsr = phy_read(r, 1);
++
++    update_link(n, r);
++    char *s = n->note;
++    const char *a = r->io ? "ports" : "mmio";
++    strcpy(s, a);
++    strcpy(s + strlen(s), bmsr == 0xFFFF ? " phy-no-answer" : " phy-ok");
++    if (is_8168g) strcpy(s + strlen(s), g_eri_ok ? " 8168g-init" : " 8168g-eri-timeout");
++}
++
++static int recover_tx(netif_t *n, r8_t *r)
++{
++    n->hw_resets++;
++    if (chip_reset(r) < 0) {
++        n->link = 0;
++        strcpy(n->note, "chip reset timeout");
++        return -1;
++    }
++    hw_start(n, r);
++    /* The frame that timed out is reported as failed.  Higher layers can
++     * retransmit; the next send starts on clean descriptors. */
++    return -1;
++}
++
++static int tx_done(desc_t *d)
++{
++    u32 t0 = timer_ms();
++    for (;;) {
++        BARRIER();
++        if (!(d->opts1 & OWN)) return 0;
++        if ((u32)(timer_ms() - t0) > TX_TIMEOUT_MS) return -1;
++        task_yield();
++    }
++}
++
+ static int tx(netif_t *n, const u8 *pkt, u32 len)
+ {
+     r8_t *r = (r8_t *)n->priv;
+     if (len > BUFSZ - 4) return -1;
+     u32 i = r->tx_cur;
+     desc_t *d = &r->tx[i];
+-    u32 t0 = timer_ms();
+-    while (d->opts1 & OWN) {
+-        if ((u32)(timer_ms() - t0) > 100) return -1;
+-        task_yield();
+-    }
++
++    /* A still-owned descriptor here means an earlier transmission stuck. */
++    if ((d->opts1 & OWN) && tx_done(d) < 0) return recover_tx(n, r);
++
+     memcpy(r->txb + i * BUFSZ, pkt, len);
+-    d->lo = (u32)(r->txb + i * BUFSZ); d->hi = 0; d->opts2 = 0;
++    d->lo = (u32)(r->txb + i * BUFSZ);
++    d->hi = 0;
++    d->opts2 = 0;
+     BARRIER();
+     d->opts1 = OWN | FS | LS | len | (i == NTX - 1 ? EOR : 0);
+     BARRIER();
+     r->tx_cur = (i + 1) % NTX;
+-    wr8(r, 0x38, 0x40);                                    /* poll the normal priority queue */
++    wr8(r, 0x38, 0x40);                 /* poll normal-priority queue */
++
++    /* OWN clear is the card's completion indication.  Without this wait,
++     * tx_ok only proved that a descriptor had been offered to the chip. */
++    if (tx_done(d) < 0) return recover_tx(n, r);
+     return 0;
+ }
+ 
+@@ -82,16 +218,17 @@
+     desc_t *d = &r->rx[r->rx_cur];
+     u32 o1 = d->opts1;
+     if (o1 & OWN) {
+-        n->link = (rd8(r, 0x6C) & 2) ? 1 : 0;
+-        u8 ph = rd8(r, 0x6C);
+-        n->speed_mbps = (ph & 0x10) ? 1000 : (ph & 8) ? 100 : (ph & 4) ? 10 : n->speed_mbps;
++        update_link(n, r);
+         return 0;
+     }
+     BARRIER();
+     u32 len = o1 & 0x3FFF;
+     int ok = (o1 & FS) && (o1 & LS) && !(o1 & (1u << 21)) && len > 4 && (len - 4) <= max;
+     int ret = 0;
+-    if (ok) { memcpy(pkt, r->rxb + r->rx_cur * BUFSZ, len - 4); ret = (int)(len - 4); }
++    if (ok) {
++        memcpy(pkt, r->rxb + r->rx_cur * BUFSZ, len - 4);
++        ret = (int)(len - 4);
++    }
+     d->opts2 = 0;
+     BARRIER();
+     d->opts1 = OWN | (r->rx_cur == NRX - 1 ? EOR : 0) | 1536;
+@@ -115,68 +252,29 @@
+         mem_disown(r);
+         memset(r, 0, sizeof *r);
+ 
+-        /* prefer the I/O ports, fall back to the memory window */
++        /* Prefer I/O ports, fall back to the memory window. */
+         for (int b = 0; b < 6 && !r->io; b++) if (pci_bar_is_io(&d, b)) r->io = pci_bar(&d, b);
+         if (!r->io)
+             for (int b = 0; b < 6 && !r->mm; b++)
+                 if (!pci_bar_is_io(&d, b)) { u32 a = pci_bar(&d, b); if (a) r->mm = (volatile u8 *)a; }
+         if (!r->io && !r->mm) continue;
+ 
+-        u16 cmd = pci_read16(d.bus, d.dev, d.fn, 0x04);          /* I/O + memory + bus master */
+-        pci_write16(d.bus, d.dev, d.fn, 0x04, (u16)(cmd | 7));
++        u16 cmd = pci_read16(d.bus, d.dev, d.fn, 0x04);
++        pci_write16(d.bus, d.dev, d.fn, 0x04, (u16)(cmd | 7)); /* IO + MEM + bus master */
+ 
+         r->rx  = (desc_t *)net_alloc(NRX * sizeof(desc_t), 256);
+         r->tx  = (desc_t *)net_alloc(NTX * sizeof(desc_t), 256);
+         r->rxb = (u8 *)net_alloc(NRX * BUFSZ, 16);
+         r->txb = (u8 *)net_alloc(NTX * BUFSZ, 16);
+         if (!r->rx || !r->tx || !r->rxb || !r->txb) return;
+-
+-        wr8(r, 0x37, 0x10);                                       /* reset */
+-        u32 t0 = timer_ms();
+-        while ((rd8(r, 0x37) & 0x10) && (u32)(timer_ms() - t0) < 300) task_yield();
++        if (chip_reset(r) < 0) continue;
+ 
+         netif_t *n = net_register("rtl8168", &d, r->io, (volatile u32 *)r->mm);
+         if (!n) return;
+-        n->priv = r; n->send = tx; n->recv = rx;
++        n->priv = r;
++        n->send = tx;
++        n->recv = rx;
+         for (int k = 0; k < 6; k++) n->mac[k] = rd8(r, (u32)k);
+-        n->chip = rd32(r, 0x40) & 0x7CC00000u;                    /* XID bits of TxConfig */
+-
+-        for (int k = 0; k < NRX; k++) {
+-            r->rx[k].lo = (u32)(r->rxb + k * BUFSZ); r->rx[k].hi = 0; r->rx[k].opts2 = 0;
+-            r->rx[k].opts1 = OWN | (k == NRX - 1 ? EOR : 0) | 1536;
+-        }
+-        for (int k = 0; k < NTX; k++) { r->tx[k].lo = r->tx[k].hi = r->tx[k].opts2 = 0; r->tx[k].opts1 = (k == NTX - 1 ? EOR : 0); }
+-        BARRIER();
+-
+-        wr8(r, 0x50, 0xC0);                                       /* unlock the config registers */
+-        wr16(r, 0xE0, (u16)((rd16(r, 0xE0) | 0x0008) & ~(0x0040 | 0x0020)));   /* C+: PCI MulRW, no vlan/csum tricks */
+-        wr16(r, 0xDA, 0x0600);                                    /* RxMaxSize */
+-        wr8(r, 0xEC, 0x3B);                                       /* MaxTxPacketSize */
+-        wr32(r, 0x20, (u32)r->tx); wr32(r, 0x24, 0);
+-        wr32(r, 0xE4, (u32)r->rx); wr32(r, 0xE8, 0);
+-        wr8(r, 0x37, 0x0C);                                       /* tx + rx enable */
+-        wr32(r, 0x40, 0x03000700);                                /* TxConfig */
+-        wr32(r, 0x44, 0x0000E70E);                                /* RxConfig: broadcast, multicast, ours */
+-        wr16(r, 0x3C, 0);                                         /* no interrupts */
+-        wr16(r, 0x3E, 0xFFFF);
+-        wr8(r, 0x50, 0x00);                                       /* lock */
+-
+-        /* PHY: page 0, power up, advertise everything, restart auto-negotiation */
+-        phy_write(r, 0x1F, 0);
+-        u16 bmcr = phy_read(r, 0);
+-        phy_write(r, 4, 0x01E1);
+-        phy_write(r, 9, 0x0300);
+-        phy_write(r, 0, (u16)((bmcr & ~0x0800) | 0x1200));
+-        u16 bmsr = phy_read(r, 1);
+-
+-        u8 ph = rd8(r, 0x6C);
+-        n->link = (ph & 2) ? 1 : 0;
+-        n->speed_mbps = (ph & 0x10) ? 1000 : (ph & 8) ? 100 : (ph & 4) ? 10 : 0;
+-        {
+-            char *s = n->note;
+-            const char *a = r->io ? "ports" : "mmio";
+-            strcpy(s, a);
+-            strcpy(s + strlen(s), bmsr == 0xFFFF ? " phy-no-answer" : " phy-ok");
+-        }
++        hw_start(n, r);
+     }
+ }
+--- a/stubs/net_stub.c
++++ b/stubs/net_stub.c
+@@ -33,6 +33,10 @@
+ int  net_dhcp(netif_t *n) { (void)n; return -1; }
+ int  net_autonet(netif_t *n) { (void)n; return -1; }
+ int  net_need_ip(void) { return -1; }
++int  net_job_start(const char *url) { (void)url; return -1; }
++int  net_job_poll(void) { return -1; }
++int  net_job_test_info(u32 *g, u32 *m, char *s, int z)
++{ (void)g; (void)m; (void)s; (void)z; return -1; }
+ int  net_ping(u32 ip, u32 t) { (void)ip; (void)t; return -1; }
+ int  net_dns(const char *n, u32 *o, u32 t) { (void)n; (void)o; (void)t; return -1; }
+ int  net_http_get(const char *u, const char *f, u32 m, u32 *g, char *s, int sm)
+--- a/tools/hosttest/browser_host.c
++++ b/tools/hosttest/browser_host.c
+@@ -0,0 +1,246 @@
++/* browser_host.c -- run the real browser.c on the host with a fake screen.
++ * Checks CSS/layout, GET forms, cache hits and reload behaviour, then writes
++ * PPM screenshots for visual inspection. No emulator or physical network. */
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include "picoapp.h"
++
++#define SW 1000
++#define SH 700
++static u32 screen32[SW * SH];
++static u8 pal[768];
++static int tick_n;
++static u32 last_sleep_ms;
++extern const u8 font8x16[256][16];
++
++static const char PAGE_ONE[] =
++    "<html><head><title>Styled technology page</title><style>"
++    "body{background:#eef3f8;color:#152238}"
++    "#centre{text-align:center;font-size:24px;color:#173f82}"
++    ".notice{background:#ffffff;border:1px solid #6688bb}"
++    ".secret{display:none}"
++    "a{color:#0055cc}"
++    "</style></head><body>"
++    "<h1 id=centre>A real styled page</h1>"
++    "<div class=notice><h2>RTL8168 networking is online</h2>"
++    "<p>This card has a <b>coloured background</b>, a border, headings, "
++    "a <a href=\"/two\">clickable second page</a> and a working form.</p>"
++    "<form action=\"/search\" method=get>"
++    "<input type=hidden name=lang value=en>"
++    "<input type=text name=q value=\"\">"
++    "<button>Search</button></form></div>"
++    "<p class=secret>HIDDEN TEXT MUST NOT BE RENDERED</p>"
++    "<h2>Readable without JavaScript</h2>"
++    "<ul><li>CSS is a bounded subset.</li><li>GET forms build ordinary URLs.</li>"
++    "<li>Back and Forward use cached pages.</li></ul>"
++    "</body></html>";
++
++static const char PAGE_TWO[] =
++    "<html><head><title>Second page</title></head><body>"
++    "<h1>Second page</h1><p>This page exists to test history and caching.</p>"
++    "<p><a href=\"/one\">Return to the styled page</a></p></body></html>";
++
++static const char RESULTS[] =
++    "<html><head><title>Search results</title><style>"
++    "body{background:#f7f7f7}.result{background:#ffffff;border:1px solid #999999}"
++    "</style></head><body><h1>Search results</h1>"
++    "<div class=result><h2>PicoOS Pro</h2>"
++    "<p>The form submitted its fields as a normal URL query.</p>"
++    "<a href=\"https://example.com/\">Example result</a></div>"
++    "</body></html>";
++
++static int fetch_count;
++static char last_url[300];
++
++static void fail(const char *msg)
++{
++    fprintf(stderr, "FAIL: %s (tick %d)\n", msg, tick_n);
++    exit(1);
++}
++static void require(int cond, const char *msg) { if (!cond) fail(msg); }
++
++static void dump(const char *name)
++{
++    FILE *f = fopen(name, "wb");
++    if (!f) fail("cannot write screenshot");
++    fprintf(f, "P6\n%d %d\n255\n", SW, SH);
++    for (int i = 0; i < SW * SH; i++) {
++        fputc((int)(screen32[i] >> 16), f);
++        fputc((int)((screen32[i] >> 8) & 255), f);
++        fputc((int)(screen32[i] & 255), f);
++    }
++    fclose(f);
++    fprintf(stderr, "wrote %s (tick %d)\n", name, tick_n);
++}
++
++static int f_gfx_mode(int on) { (void)on; return 1; }
++static int f_gfx_size(int *w, int *h) { *w = SW; *h = SH; return 1; }
++static void *f_malloc(size_t n) { return malloc(n); }
++static void f_free(void *p) { free(p); }
++static u32 f_ms(void) { return (u32)tick_n * 15; }
++static int f_poll(void) { return 0; }
++static int f_mouse_px(int *x, int *y, int *b) { (void)x; (void)y; (void)b; return 0; }
++static int f_wheel(void) { return 0; }
++static void f_setpal(const u8 *p) { memcpy(pal, p, 768); }
++static const u8 *f_glyph(int c) { return font8x16[(u8)c]; }
++static void f_puts(const char *s) { fputs(s, stderr); }
++static const char *f_tls_error(void) { return "no error"; }
++
++static int f_blit(const u8 *fr, int fw, int fh, int x, int y, int w, int h)
++{
++    (void)fh;
++    for (int j = y; j < y + h; j++)
++        for (int i = x; i < x + w; i++) {
++            const u8 *c = pal + fr[j * fw + i] * 3;
++            screen32[j * SW + i] = (u32)c[0] << 16 | (u32)c[1] << 8 | c[2];
++        }
++    return 1;
++}
++
++static int f_net_get(const char *url, char *buf, u32 max, u32 *got, char *st, int sm)
++{
++    const char *body = PAGE_ONE;
++    (void)sm;
++    fetch_count++;
++    if (strlen(url) >= sizeof last_url) fail("test URL overflow");
++    strcpy(last_url, url);
++    if (strstr(url, "/two")) body = PAGE_TWO;
++    else if (strstr(url, "/search?") || strstr(url, "duckduckgo")) body = RESULTS;
++    u32 n = (u32)strlen(body);
++    if (n > max) n = max;
++    memcpy(buf, body, n);
++    buf[n] = 0;
++    *got = n;
++    strcpy(st, "HTTP/1.1 200 OK");
++    return 0;
++}
++
++static picoapi_t fake;
++picoapi_t *api = &fake;
++
++#include "../../apps/browser.c"
++
++static int has_item_flag(u16 flag)
++{
++    for (int i = 0; i < nitems; i++) if (items[i].flags & flag) return 1;
++    return 0;
++}
++
++static int visible_text(const char *s)
++{
++    int n = (int)strlen(s);
++    for (int i = 0; i < nitems; i++) {
++        if (items[i].flags & (F_BOX | F_RULE | F_BULLET)) continue;
++        for (int k = 0; k + n <= items[i].len; k++)
++            if (!memcmp(pool + items[i].off + k, s, (size_t)n)) return 1;
++    }
++    return 0;
++}
++
++static void check_styled_page(void)
++{
++    require(ncss >= 5, "style rules were not parsed");
++    require(nforms == 1 && nctrls == 3, "hidden/text/submit controls missing");
++    require(has_item_flag(F_BOX), "CSS background/border box missing");
++    require(has_item_flag(F_COLOR), "CSS text colour missing");
++    require(has_item_flag(F_INPUT) && has_item_flag(F_BUTTON), "form controls not laid out");
++    require(!visible_text("HIDDEN"), "display:none content became visible");
++    require(visible_text("coloured"), "ordinary styled text missing");
++}
++
++static void script(void)
++{
++    if (tick_n == 1) require(last_sleep_ms == 1, "browser input loop is not using 1 ms polling");
++    if (tick_n == 2) {
++        require(nforms == 1 && nctrls == 2, "start-page search form missing");
++        require(has_item_flag(F_BOX), "start-page CSS card missing");
++        dump("browser-v7-home.ppm");
++    }
++    if (tick_n == 4) {
++        s_cpy(ctrls[0].value, "pico os", sizeof ctrls[0].value);
++        submit_form(2);
++        require(fetch_count == 1, "start form did not fetch results");
++        require(strstr(last_url, "?q=pico+os") != NULL, "start form query encoding wrong");
++    }
++    if (tick_n == 6) dump("browser-v7-form-results.ppm");
++    if (tick_n == 8) {
++        navigate("https://test.local/one", 1);
++        require(fetch_count == 2, "styled page fetch count wrong");
++        check_styled_page();
++    }
++    if (tick_n == 10) dump("browser-v7-styled-page.ppm");
++    if (tick_n == 11) {
++        input_focus = 2;
++        const char *typed = "rtl8168";
++        for (int i = 0; typed[i]; i++) handle_key(typed[i]);
++        require(str_eq(ctrls[1].value, typed), "keyboard input did not reach the text field");
++        need_draw = 1;
++    }
++    if (tick_n == 12) {
++        dump("browser-v7-form-filled.ppm");
++        handle_key('\n');
++        require(fetch_count == 3, "styled form did not fetch");
++        require(str_eq(last_url, "https://test.local/search?lang=en&q=rtl8168"),
++                "hidden and text form fields were not submitted correctly");
++    }
++    if (tick_n == 14) {
++        navigate("https://test.local/two", 1);
++        require(fetch_count == 4, "second page fetch count wrong");
++    }
++    if (tick_n == 16) {
++        go_back();
++        require(fetch_count == 4, "Back fetched search results instead of using cache");
++        require(cache_hits == 1, "first cache hit not recorded");
++    }
++    if (tick_n == 18) {
++        go_back();
++        require(fetch_count == 4, "Back fetched styled page instead of using cache");
++        require(cache_hits == 2, "second cache hit not recorded");
++        check_styled_page();
++        require(has_prefix(status, "Cached"), "cached status not visible");
++    }
++    if (tick_n == 19) dump("browser-v7-cached-page.ppm");
++    if (tick_n == 20) {
++        reload();
++        require(fetch_count == 5, "Reload incorrectly used cache");
++        check_styled_page();
++    }
++    if (tick_n == 22) {
++        navigate("about:home", 1);
++        require(fetch_count == 5, "Home should not use the network");
++        require(nforms == 1 && nctrls == 2, "Home did not rebuild start page");
++    }
++    if (tick_n == 24) {
++        fprintf(stderr, "ALL BROWSER HOST CHECKS PASSED (fetches=%d, cache hits=%d)\n",
++                fetch_count, cache_hits);
++        exit(0);
++    }
++}
++
++static void f_sleep(u32 ms)
++{
++    last_sleep_ms = ms;
++    tick_n++;
++    script();
++}
++
++int main(void)
++{
++    fake.gfx_mode = f_gfx_mode;
++    fake.gfx_size = f_gfx_size;
++    fake.malloc = f_malloc;
++    fake.free = f_free;
++    fake.ms = f_ms;
++    fake.poll = f_poll;
++    fake.mouse_px = f_mouse_px;
++    fake.mouse_wheel = f_wheel;
++    fake.setpal = f_setpal;
++    fake.glyph_rows = f_glyph;
++    fake.puts = f_puts;
++    fake.tls_error = f_tls_error;
++    fake.blit_rect = f_blit;
++    fake.net_get = f_net_get;
++    fake.sleep = f_sleep;
++    return app_main(0, NULL);
++}
+--- a/tools/hosttest/build.sh
++++ b/tools/hosttest/build.sh
+@@ -9,7 +9,10 @@
+ sed 's|#include "pico.h"|#include "hshim.h"|' kernel/font8x16.c > build_host/font_host.c
+ gcc -O1 -w -Itools/hosttest -c build_host/font_host.c -o build_host/font_host.o
+ gcc -O1 -w -Itools/hosttest -Iapps -o build_host/menu_host tools/hosttest/menu_host.c build_host/wm_host.o build_host/font_host.o
++gcc -O1 -w -Itools/hosttest -Iapps -o build_host/browser_host tools/hosttest/browser_host.c build_host/font_host.o
+ (cd tools/hosttest/out && ../../../build_host/menu_host)
+ (cd tools/hosttest/out && SCEN=net ../../../build_host/menu_host)
++(cd tools/hosttest/out && SCEN=netdns ../../../build_host/menu_host)
++(cd tools/hosttest/out && ../../../build_host/browser_host)
+ for f in tools/hosttest/out/*.ppm; do python3 tools/ppm2png.py "$f" "${f%.ppm}.png"; rm "$f"; done
+ ls tools/hosttest/out
+--- a/tools/hosttest/menu_host.c
++++ b/tools/hosttest/menu_host.c
+@@ -56,6 +56,7 @@
+ static u32 fb[SW * SH];
+ static u8  pal[768];
+ static int tick_n, mouse_x = 400, mouse_y = 300, mouse_b;
++static u32 last_sleep_ms;
+ static int pending_keys[64], npk;
+ static char shotname[64];
+ 
+@@ -89,8 +90,8 @@
+ static void f_cursor(int on) { (void)on; }
+ static void f_rtc(int *h, int *m, int *s) { *h = 14; *m = 7; *s = 0; }
+ static int f_usb_mouse(void) { return 1; }
+-static const char *progs[] = { "hello.pico", "snake.pico", "web.pico", "doom.pico", "calculator.pico" };
+-static int f_programs(int i, char *n, u32 *sz) { if (i >= 5) return 0; strcpy(n, progs[i]); if (sz) *sz = 1000; return 1; }
++static const char *progs[] = { "hello.pico", "snake.pico", "web.pico", "doom.pico", "calculator.pico", "gl3d.pico" };
++static int f_programs(int i, char *n, u32 *sz) { if (i >= (int)(sizeof progs / sizeof progs[0])) return 0; strcpy(n, progs[i]); if (sz) *sz = 1000; return 1; }
+ static int f_files(int i, char *n, u32 *sz) { (void)i; (void)n; (void)sz; return 0; }
+ static void f_meminfo(pico_mem_t *m) { m->total = 64 << 20; m->used = 12 << 20; m->free_bytes = 52 << 20; m->blocks = 40; m->kernel_bytes = 300000; }
+ static int f_tasks(int i, pico_task_t *t) { (void)i; (void)t; return 0; }
+@@ -106,8 +107,38 @@
+ static int net_state = 1;   /* 0 no card, 1 card without address, 2 connected */
+ static int f_net_status(char *b, int m) { (void)m;
+     if (net_state == 0) { strcpy(b, "no network card"); return -1; }
+-    strcpy(b, net_state == 1 ? "e1000 no address" : "e1000 10.0.2.15"); return 0; }
++    strcpy(b, net_state == 1 ? "rtl8168 no address" : "rtl8168 192.168.1.194"); return 0; }
++static int f_net_detail(char *b, int m)
++{
++    (void)m;
++    strcpy(b, net_state == 2 ?
++        "link: carrier detected, 100 Mb/s\nMAC 30:5a:3a:45:9f:c6\nIP 192.168.1.194, mask 255.255.255.0\nGW 192.168.1.1, DNS 192.168.1.1\nTX 6 (ok 6, failed 0), RX 24\nRX: ARP 8, IPv4 16, DHCP 0\nDHCP offers 0, ACKs 0; address passive /24\nchip 0x4c000000 ports phy-ok 8168g-init" :
++        "link: carrier detected, 100 Mb/s\nMAC 30:5a:3a:45:9f:c6\nIP 0.0.0.0, mask 0.0.0.0\nGW 0.0.0.0, DNS 0.0.0.0\nTX 8 (ok 8, failed 0), RX 16\nRX: ARP 5, IPv4 11, DHCP 0\nDHCP offers 0, ACKs 0; address none\nchip 0x4c000000 ports phy-ok 8168g-init");
++    return 0;
++}
+ static int f_net_up(void) { net_state = 2; return 0; }
++static int fake_job_left, fake_job_test;
++static int f_net_start(int test)
++{ fake_job_left = 12; fake_job_test = test; return 1; }
++static int f_net_poll(void)
++{
++    if (fake_job_left <= 0) return -1;
++    if (--fake_job_left) return 1;
++    net_state = 2;
++    if (fake_job_test && getenv("SCEN") && !strcmp(getenv("SCEN"), "netdns")) return -2;
++    return 0;
++}
++static int f_net_test_info(u32 *got, u32 *ms, char *st, int sm)
++{
++    (void)sm;
++    if (!fake_job_test) return -1;
++    if (getenv("SCEN") && !strcmp(getenv("SCEN"), "netdns")) {
++        *got = 0; *ms = 0; strcpy(st, "Numeric IP also fails; this is not DNS-only.");
++        return 0;
++    }
++    *got = 1256; *ms = 0; strcpy(st, "HTTP/1.1 200 OK");
++    return 0;
++}
+ static int f_net_get(const char *u, char *buf, u32 max, u32 *got, char *st, int sm)
+ { (void)u; (void)max; (void)sm; strcpy(buf, "<html><title>Example Domain</title>"); *got = 1256; strcpy(st, "HTTP/1.1 200 OK"); return 0; }
+ static int f_usb_info(char *b, int m) { (void)m; strcpy(b, "usb ok"); return 6; }
+@@ -152,7 +183,7 @@
+ 
+ static void f_sleep(u32 ms)
+ {
+-    (void)ms;
++    last_sleep_ms = ms;
+     tick_n++;
+     for (int i = 0; i < 64; i++) if (prog_surf[i] && !killed[i]) run_program(i);
+     extern void script(void);
+@@ -197,10 +228,22 @@
+         int bx, by, bw, bh;
+         net_btn_rect(&wins[id], 0, &bx, &by, &bw, &bh);
+         click_at(bx + 40, by + 15, 40);                        /* Connect */
++        if (tick_n == 42 && !net_busy) {
++            fprintf(stderr, "FAIL: Connect did not start a background job\n"); exit(1);
++        }
++        if (tick_n == 43) { mouse_x += 37; mouse_y -= 11; }
++        if (tick_n == 44) {
++            if (!net_busy || mx != mouse_x || my != mouse_y) {
++                fprintf(stderr, "FAIL: mouse/event loop stalled during network job\n"); exit(1);
++            }
++            fprintf(stderr, "ok: mouse moved while the network job was busy\n");
++        }
++        if (tick_n == 45) shot("n1b_background.ppm");
+         if (tick_n == 60) shot("n2_connected.ppm");
+         net_btn_rect(&wins[id], 1, &bx, &by, &bw, &bh);
+         click_at(bx + 40, by + 15, 70);                        /* Test */
+-        if (tick_n == 100) shot("n3_tested.ppm");
++        if (tick_n == 100) shot(getenv("SCEN") && !strcmp(getenv("SCEN"), "netdns") ?
++                                "n3_dns_probe.ppm" : "n3_tested.ppm");
+         net_btn_rect(&wins[id], 2, &bx, &by, &bw, &bh);
+         click_at(bx + 40, by + 15, 110);                       /* Browser */
+     }
+@@ -209,7 +252,15 @@
+ 
+ void script(void)
+ {
+-    if (getenv("SCEN") && !strcmp(getenv("SCEN"), "net")) { script_net(); return; }
++    if (tick_n == 1) {
++        if (last_sleep_ms != 1) { fprintf(stderr, "FAIL: desktop polling is not 1 ms\n"); exit(1); }
++        if (strcmp(PICOOS_VERSION, "2.2")) { fprintf(stderr, "FAIL: version macro is not 2.2\n"); exit(1); }
++        if (!hidden_prog("gl3d.pico") || nprog != 5) { fprintf(stderr, "FAIL: GL3D launcher filtering\n"); exit(1); }
++        for (int i = 0; i < nprog; i++) if (seq(prog[i], "gl3d.pico")) {
++            fprintf(stderr, "FAIL: GL3D is visible in programs\n"); exit(1);
++        }
++    }
++    if (getenv("SCEN") && (!strcmp(getenv("SCEN"), "net") || !strcmp(getenv("SCEN"), "netdns"))) { script_net(); return; }
+     if (tick_n == 5) send_key(KEY_F1);
+     type("hello", 8);
+     if (tick_n == 15) send_key('\n');
+@@ -251,7 +302,9 @@
+     fake.fs_write = f_fs_write; fake.text = f_text; fake.power = f_power; fake.puts = f_puts;
+     fake.setcolor = f_setcolor; fake.clear = f_clear; fake.shell = f_shell;
+     fake.setpal = f_setpal;
+-    fake.net_up = f_net_up; fake.net_get = f_net_get;
++    fake.net_up = f_net_up; fake.net_get = f_net_get; fake.net_detail = f_net_detail;
++    fake.net_start = f_net_start; fake.net_poll = f_net_poll;
++    fake.net_test_info = f_net_test_info;
+     (void)f_none; (void)f_win_cursor;
+     return app_main(0, 0);
+ }
+--- a/tools/nettest/nettest.c
++++ b/tools/nettest/nettest.c
+@@ -5,11 +5,48 @@
+ #include <fcntl.h>
+ #include <time.h>
+ #include <errno.h>
++#include <pthread.h>
+ #include "pico.h"
+ #include "net.h"
+ 
+ u32 timer_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (u32)(t.tv_sec * 1000 + t.tv_nsec / 1000000); }
+ void task_yield(void) { usleep(300); }
++
++/* Minimal real-thread task model for the new background-job API.  The main
++ * test thread only polls; DHCP/HTTP runs in the worker just as in PicoOS. */
++static pthread_t fake_thread;
++static void (*fake_fn)(void *);
++static void *fake_arg;
++static volatile int fake_zombie = 1;
++static int fake_creates, fake_reaps;
++static void *fake_trampoline(void *p)
++{
++    (void)p;
++    fake_fn(fake_arg);
++    __asm__ volatile("" ::: "memory");
++    fake_zombie = 1;
++    return NULL;
++}
++int task_create(const char *name, void (*fn)(void *), void *arg,
++                void *image, void *argblk, int foreground)
++{
++    (void)name; (void)image; (void)argblk; (void)foreground;
++    if (!fake_zombie) return -12;
++    fake_fn = fn; fake_arg = arg; fake_zombie = 0;
++    if (pthread_create(&fake_thread, NULL, fake_trampoline, NULL) != 0) {
++        fake_zombie = 1; return -1;
++    }
++    fake_creates++;
++    return 1;
++}
++int task_done(int pid) { return pid == 1 && fake_zombie; }
++void task_reap(int pid)
++{
++    if (pid == 1 && fake_zombie && fake_reaps < fake_creates) {
++        pthread_join(fake_thread, NULL); fake_reaps++;
++    }
++}
++
+ void *kmalloc(size_t n) { return malloc(n); }
+ void kfree(void *p) { free(p); }
+ void mem_disown(void *p) { (void)p; }
+@@ -18,7 +55,26 @@
+ void e1000_init(void) {} void rtl8139_init(void) {} void rtl8168_init(void) {} int pcnet_init(void) { return 0; }
+ 
+ static int tapfd;
+-static int f_send(netif_t *n, const u8 *p, u32 l) { (void)n; return write(tapfd, p, l) == (ssize_t)l ? 0 : -1; }
++static int dhcp_padded, dhcp_short;
++static int f_send(netif_t *n, const u8 *p, u32 l)
++{
++    (void)n;
++    if (l >= 42 && p[12] == 0x08 && p[13] == 0x00) {
++        const u8 *ip = p + 14;
++        u32 ihl = (u32)(ip[0] & 15) * 4;
++        if (ip[9] == 17 && ihl >= 20 && l >= 14 + ihl + 8) {
++            const u8 *u = ip + ihl;
++            u16 sp = (u16)((u[0] << 8) | u[1]);
++            u16 dp = (u16)((u[2] << 8) | u[3]);
++            u16 ul = (u16)((u[4] << 8) | u[5]);
++            if (sp == 68 && dp == 67 && ul >= 8) {
++                if (ul - 8 >= 300) dhcp_padded = 1;
++                else dhcp_short = 1;
++            }
++        }
++    }
++    return write(tapfd, p, l) == (ssize_t)l ? 0 : -1;
++}
+ static int f_recv(netif_t *n, u8 *p, u32 max) { (void)n; ssize_t r = read(tapfd, p, max); return r > 0 ? (int)r : 0; }
+ 
+ static int fails;
+@@ -35,11 +91,77 @@
+     n->send = f_send; n->recv = f_recv; n->link = 1;
+ 
+     char b[32];
+-    printf("DHCP\n");
+-    int r = net_dhcp(n);
+-    net_fmt_ip(n->ip, b);
+-    CHECK(r == 0 && n->ip == net_ip("10.0.2.15"), "lease %s", b);
+-    CHECK(n->gw == net_ip("10.0.2.2") && n->dns == net_ip("10.0.2.2") && n->mask == net_ip("255.255.255.0"), "router, dns, mask");
++    int r;
++    if (getenv("AUTONET_IPV4_ONLY")) {
++        printf("AUTOCONFIG NEGATIVE (IPv4 peer, no ARP gateway evidence)\n");
++        r = net_autonet(n);
++        CHECK(r == -3 && !n->ip && !n->gw && !n->ip_source && n->rx_ipv4 > 0 && n->rx_arp == 0,
++              "IPv4-only peer is not promoted to gateway (r=%d, ARP=%u, IPv4=%u)", r, n->rx_arp, n->rx_ipv4);
++        printf("\n%s (%d failed)\n", fails ? "FAILED" : "ALL PASSED", fails);
++        return fails != 0;
++    }
++    if (getenv("AUTONET_NONE")) {
++        printf("AUTOCONFIG NEGATIVE (no DHCP and no usable traffic)\n");
++        r = net_autonet(n);
++        CHECK(r == -3 && !n->ip && !n->gw && !n->ip_source, "no gateway means no invented address (r=%d)", r);
++        printf("\n%s (%d failed)\n", fails ? "FAILED" : "ALL PASSED", fails);
++        return fails != 0;
++    }
++    if (getenv("NOLINK")) {
++        printf("CONNECT NEGATIVE (no carrier)\n");
++        n->link = 0;
++        r = net_autonet(n);
++        CHECK(r == -2 && !n->ip, "no carrier reported separately (r=%d)", r);
++        printf("\n%s (%d failed)\n", fails ? "FAILED" : "ALL PASSED", fails);
++        return fails != 0;
++    }
++    if (getenv("JOBTEST")) {
++        int with_http = !strcmp(getenv("JOBTEST"), "http");
++        printf("ASYNC %s (worker thread, nonblocking start/poll)\n", with_http ? "DHCP + HTTP" : "DHCP");
++        u32 started = timer_ms();
++        r = net_job_start(with_http ? "http://pico.test/hello" : NULL);
++        u32 start_ms = timer_ms() - started;
++        CHECK(r == 1 && start_ms < 250, "start returned immediately (%u ms)", start_ms);
++        CHECK(net_job_start(NULL) == 1 && fake_creates == 1, "second start cannot duplicate the worker");
++        int polls = 0;
++        while ((r = net_job_poll()) == 1 && polls < 30000) { usleep(1000); polls++; }
++        CHECK(r == 0 && polls < 30000, "worker completed and was reaped (polls=%d, r=%d)", polls, r);
++        CHECK(fake_creates == 1 && fake_reaps == 1, "exactly one task created and reaped");
++        net_fmt_ip(n->ip, b);
++        CHECK(n->ip == net_ip("10.0.2.15") && n->ip_source == 1, "worker obtained lease %s", b);
++        if (with_http) {
++            u32 got = 0, ms = 0; char status[64];
++            CHECK(net_job_test_info(&got, &ms, status, sizeof status) == 0 && got == 13,
++                  "HTTP result retained after reaping (%u bytes, %u ms, %s)", got, ms, status);
++            if (getenv("DNS_FALLBACK")) {
++                r = net_job_start("http://nothere.invalid/");
++                polls = 0;
++                while ((r = net_job_poll()) == 1 && polls < 10000) { usleep(1000); polls++; }
++                CHECK(r == -2, "worker preserves DNS failure for the UI (r=%d)", r);
++                CHECK(net_job_test_info(&got, &ms, status, sizeof status) == 0 &&
++                      strstr(status, "Numeric IP works") != NULL,
++                      "numeric no-DNS probe result: %s", status);
++                CHECK(fake_creates == 2 && fake_reaps == 2, "diagnostic worker also created and reaped exactly once");
++            }
++        }
++    } else if (getenv("AUTONET")) {
++        printf("AUTOCONFIG (DHCP server disabled, ARP traffic only)\n");
++        r = net_autonet(n);
++        net_fmt_ip(n->ip, b);
++        CHECK(r == 0 && n->ip_source == 2, "passive lease %s", b);
++        CHECK((n->ip & net_ip("255.255.255.0")) == net_ip("10.0.2.0") && n->ip != net_ip("10.0.2.2"), "free address in learned /24");
++        CHECK(n->gw == net_ip("10.0.2.2") && n->dns == net_ip("10.0.2.2") && n->mask == net_ip("255.255.255.0"), "learned router, dns, mask");
++        CHECK(n->dhcp_offers == 0 && n->rx_arp > 0, "no DHCP offer; ARP evidence counted");
++    } else {
++        printf("DHCP\n");
++        r = net_dhcp(n);
++        net_fmt_ip(n->ip, b);
++        CHECK(r == 0 && n->ip == net_ip("10.0.2.15"), "lease %s", b);
++        CHECK(n->ip_source == 1 && n->dhcp_offers == 1 && n->dhcp_acks == 1, "DHCP source and reply counters");
++        CHECK(n->gw == net_ip("10.0.2.2") && n->dns == net_ip("10.0.2.2") && n->mask == net_ip("255.255.255.0"), "router, dns, mask");
++    }
++
++    CHECK(dhcp_padded && !dhcp_short, "all outgoing DHCP requests are padded to at least 300 bytes");
+ 
+     if (getenv("ONLY")) {
+         static char b2[400000]; u32 g = 0; char s2[96];
+@@ -49,6 +171,9 @@
+         printf("\n");
+         return 0;
+     }
++    CHECK(NET_TCP_BUF == 65536 && (NET_TCP_BUF & (NET_TCP_BUF - 1)) == 0,
++          "TCP receive buffer is a 64 KiB power-of-two ring");
++
+     printf("ICMP\n");
+     int rtt = net_ping(net_ip("10.0.2.2"), 2000);
+     CHECK(rtt > 0, "ping gateway: %d ms", rtt);
+@@ -56,7 +181,22 @@
+     printf("DNS\n");
+     u32 ip = 0;
+     CHECK(net_dns("pico.test", &ip, 3000) == 0 && ip == net_ip("10.0.2.2"), "pico.test resolves");
++    CHECK(net_dns("cname.test", &ip, 3000) == 0 && ip == net_ip("10.0.2.2"),
++          "CNAME followed by a separate compressed A record resolves");
+     CHECK(net_dns("nothere.invalid", &ip, 3000) < 0, "unknown name fails");
++    if (getenv("DNS_FALLBACK")) {
++        u32 dns_start = timer_ms();
++        CHECK(net_dns("fallback.test", &ip, 4000) == 0 && ip == net_ip("10.0.2.2"),
++              "silent configured DNS falls back to 1.1.1.1 (%u ms)", timer_ms() - dns_start);
++        dns_start = timer_ms();
++        CHECK(net_dns("fallback2.test", &ip, 4000) == 0 && ip == net_ip("10.0.2.2"),
++              "two silent resolvers fall back to 8.8.8.8 (%u ms)", timer_ms() - dns_start);
++        dns_start = timer_ms();
++        int dns_rc = net_dns("silent.test", &ip, 4000);
++        u32 dns_ms = timer_ms() - dns_start;
++        CHECK(dns_rc < 0 && dns_ms >= 3500 && dns_ms < 6500,
++              "all resolvers silent: bounded total failure (%d, %u ms)", dns_rc, dns_ms);
++    }
+ 
+     printf("HTTP\n");
+     static char buf[600000];
+@@ -64,10 +204,12 @@
+     r = net_http_fetch("http://pico.test/hello", buf, sizeof buf, &got, st, sizeof st);
+     CHECK(r == 0 && got == 13 && !memcmp(buf, "hello, world\n", 13), "GET /hello (%u bytes, \"%s\")", got, st);
+ 
++    u32 big_start = timer_ms();
+     r = net_http_fetch("http://pico.test/big", buf, sizeof buf, &got, st, sizeof st);
++    u32 big_ms = timer_ms() - big_start;
+     int good = (r == 0 && got == 300000);
+     for (u32 i = 0; good && i < got; i++) if ((u8)buf[i] != (u8)(i * 7 + 3)) { good = 0; printf("  first bad byte at %u\n", i); }
+-    CHECK(good, "GET /big: 300000 bytes intact (got %u, r=%d)", got, r);
++    CHECK(good, "GET /big: 300000 bytes intact (got %u, r=%d, %u ms)", got, r, big_ms);
+ 
+     r = net_http_fetch("http://pico.test/chunked", buf, sizeof buf, &got, st, sizeof st);
+     CHECK(r == 0 && got == 26 && !memcmp(buf, "abcdefghijklmnopqrstuvwxyz", 26), "chunked body decoded (%u bytes)", got);
+@@ -85,10 +227,12 @@
+     r = net_http_fetch("https://pico.test:4434/hello", buf, sizeof buf, &got, st, sizeof st);
+     CHECK(r == 0 && got == 13 && !memcmp(buf, "hello, world\n", 13), "ECDSA-certificate server: GET /hello (r=%d, %u bytes, tls: %s, status \"%s\")", r, got, net_tls_error(), st);
+ 
++    big_start = timer_ms();
+     r = net_http_fetch("https://pico.test:4433/big", buf, sizeof buf, &got, st, sizeof st);
++    big_ms = timer_ms() - big_start;
+     good = (r == 0 && got == 300000);
+     for (u32 i = 0; good && i < got; i++) if ((u8)buf[i] != (u8)(i * 7 + 3)) { good = 0; printf("  first bad byte at %u\n", i); }
+-    CHECK(good, "300000 bytes over TLS intact (got %u, r=%d, status \"%s\", tls: %s)", got, r, st, net_tls_error());
++    CHECK(good, "300000 bytes over TLS intact (got %u, r=%d, %u ms, status \"%s\", tls: %s)", got, r, big_ms, st, net_tls_error());
+ 
+     r = net_http_fetch("https://pico.test:4435/hello", buf, sizeof buf, &got, st, sizeof st);
+     CHECK(r == -10 && strlen(net_tls_error()) > 5, "TLS-1.3-only server fails cleanly, no hang: \"%s\"", net_tls_error());
+--- a/tools/nettest/rtl8168_test.c
++++ b/tools/nettest/rtl8168_test.c
+@@ -0,0 +1,216 @@
++/* Host-side RTL8168 register/descriptor simulation.
++ *
++ * This runs the real net/rtl8168.c, not a reimplementation.  It verifies
++ * that send() waits for OWN to clear, that a stuck transmitter causes a
++ * complete reset/reprogram followed by a successful retry, and that XID
++ * 0x4c000000 receives its RTL8168G-specific FIFO/RX configuration.  It is
++ * not a substitute for testing actual Realtek silicon.
++ */
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <stdint.h>
++#include <sys/mman.h>
++#include <unistd.h>
++
++#include "pico.h"
++#include "net.h"
++#include "../../net/rtl8168.c"
++
++static u8 *mm;
++static u32 now_ms;
++static int complete_tx = 1;
++static int reset_count;
++static u32 phyar_last;
++static u16 phy_regs[32];
++static u32 eri_cmd_log[32], eri_data_log[32];
++static int eri_count, eri_hang;
++static netif_t nic;
++static int fails;
++
++#define CHECK(c, ...) do { \
++    if (c) printf("  ok    " __VA_ARGS__); \
++    else { printf("  FAIL  " __VA_ARGS__); fails++; } \
++    printf("\n"); \
++} while (0)
++
++static u32 load32(u32 off)
++{
++    return (u32)mm[off] | ((u32)mm[off + 1] << 8) |
++           ((u32)mm[off + 2] << 16) | ((u32)mm[off + 3] << 24);
++}
++
++static void store32(u32 off, u32 v)
++{
++    mm[off] = (u8)v;
++    mm[off + 1] = (u8)(v >> 8);
++    mm[off + 2] = (u8)(v >> 16);
++    mm[off + 3] = (u8)(v >> 24);
++}
++
++u32 timer_ms(void) { return now_ms; }
++
++void task_yield(void)
++{
++    now_ms++;
++
++    if (mm[0x37] & 0x10) {
++        mm[0x37] &= (u8)~0x10;
++        store32(0x40, 0x4C000800u);       /* reset restores XID 0x4c0 */
++        store32(0x44, 0);
++        store32(0xF0, MISC_RXDV_GATED);   /* and the VER40 defaults */
++        store32(0x74, 0);
++        mm[0xEC] = 0;
++        reset_count++;
++    }
++
++    /* Emulate the PHYAR handshake for both reads and writes. */
++    u32 v = load32(0x60);
++    if (v != phyar_last) {
++        unsigned reg = (v >> 16) & 31;
++        if (v & 0x80000000u) {
++            phy_regs[reg] = (u16)v;
++            v &= ~0x80000000u;             /* write complete */
++        } else {
++            v = 0x80000000u | (reg << 16) | phy_regs[reg];
++        }
++        store32(0x60, v);
++        phyar_last = v;
++    }
++
++    /* Emulate the ERI write handshake and retain every command for checks. */
++    u32 e = load32(0x74);
++    if (e & ERIAR_FLAG) {
++        if (eri_count < 32) {
++            eri_cmd_log[eri_count] = e;
++            eri_data_log[eri_count] = load32(0x70);
++        }
++        eri_count++;
++        if (!eri_hang) store32(0x74, e & ~ERIAR_FLAG);
++    }
++
++    if (complete_tx && nic.priv) {
++        r8_t *r = (r8_t *)nic.priv;
++        for (int i = 0; i < NTX; i++) {
++            if (r->tx[i].opts1 & OWN) {
++                BARRIER();
++                r->tx[i].opts1 &= ~OWN;    /* hardware TX completion */
++            }
++        }
++    }
++}
++
++void net_delay(u32 ms)
++{
++    u32 start = now_ms;
++    while ((u32)(now_ms - start) < ms) task_yield();
++}
++
++void *kmalloc(size_t n) { return calloc(1, n); }
++void kfree(void *p) { free(p); }
++void mem_disown(void *p) { (void)p; }
++void *net_alloc(u32 size, u32 align) { (void)align; return calloc(1, size); }
++void net_free(void *p) { free(p); }
++
++netif_t *net_register(const char *name, pci_dev_t *pci, u32 io, volatile u32 *mmio)
++{
++    memset(&nic, 0, sizeof nic);
++    strncpy(nic.name, name, sizeof nic.name - 1);
++    nic.present = 1;
++    nic.io = io;
++    nic.mmio = mmio;
++    if (pci) nic.pci = *pci;
++    return &nic;
++}
++
++int pci_find_class(u8 cls, u8 sub, u8 progif, int index, pci_dev_t *out)
++{
++    (void)cls; (void)sub; (void)progif;
++    if (index != 0) return 0;
++    memset(out, 0, sizeof *out);
++    out->vendor = 0x10EC;
++    out->device = 0x8168;
++    return 1;
++}
++
++u32 pci_bar(const pci_dev_t *d, int bar) { (void)d; return bar == 0 ? (u32)(uintptr_t)mm : 0; }
++int pci_bar_is_io(const pci_dev_t *d, int bar) { (void)d; (void)bar; return 0; }
++u16 pci_read16(u8 bus, u8 dev, u8 fn, u8 off) { (void)bus; (void)dev; (void)fn; (void)off; return 0; }
++void pci_write16(u8 bus, u8 dev, u8 fn, u8 off, u16 val) { (void)bus; (void)dev; (void)fn; (void)off; (void)val; }
++
++u8 inb(u16 port) { (void)port; return 0; }
++u16 inw(u16 port) { (void)port; return 0; }
++u32 inl(u16 port) { (void)port; return 0; }
++void outb(u16 port, u8 value) { (void)port; (void)value; }
++void outw(u16 port, u16 value) { (void)port; (void)value; }
++void outl(u16 port, u32 value) { (void)port; (void)value; }
++
++int main(void)
++{
++    mm = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
++              MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
++    if (mm == MAP_FAILED) { perror("mmap"); return 2; }
++    memset(mm, 0, 4096);
++    const u8 mac[6] = { 0x30, 0x5a, 0x3a, 0x45, 0x9f, 0xc6 };
++    memcpy(mm, mac, 6);
++    mm[0x6C] = 0x0A;                       /* carrier + 100 Mb/s */
++    store32(0x40, 0x4C000800u);
++    store32(0xF0, MISC_RXDV_GATED);
++    phy_regs[0] = 0x1000;
++    phy_regs[1] = 0x792D;
++
++    rtl8168_init();
++    r8_t *r = (r8_t *)nic.priv;
++    CHECK(nic.present && nic.send && nic.recv && r != NULL, "MMIO controller registered");
++    CHECK(reset_count == 1 && nic.hw_resets == 0, "one initial reset");
++    CHECK(nic.chip == 0x4C000000u, "RTL8168G XID captured before TxConfig: 0x%08x", nic.chip);
++    CHECK(nic.link && nic.speed_mbps == 100, "carrier and speed read");
++    CHECK(!memcmp(nic.mac, mac, 6) && strstr(nic.note, "phy-ok") != NULL, "MAC and PHY status read");
++    CHECK(load32(0x40) == 0x03000780u, "VER40 TxConfig includes AUTO_FIFO: 0x%08x", load32(0x40));
++    CHECK(load32(0x44) == 0x0000EF0Eu, "VER40 RxConfig includes RX_EARLY_OFF: 0x%08x", load32(0x44));
++    CHECK(mm[0xEC] == 0x27 && !(load32(0xF0) & MISC_RXDV_GATED),
++          "MaxTxPacketSize 0x27 and RXDV gating disabled");
++    CHECK(eri_count == 4 &&
++          eri_cmd_log[0] == 0x8000F0C8u && eri_data_log[0] == 0x00080002u &&
++          eri_cmd_log[1] == 0x8000F0E8u && eri_data_log[1] == 0x00100006u &&
++          eri_cmd_log[2] == 0x800010CCu && eri_data_log[2] == 0x38 &&
++          eri_cmd_log[3] == 0x800010D0u && eri_data_log[3] == 0x48,
++          "four VER40 ERI FIFO/pause writes completed (%d)", eri_count);
++    CHECK(strstr(nic.note, "8168g-init") != NULL, "driver reports completed 8168G init: %s", nic.note);
++
++    u8 frame[60];
++    for (int i = 0; i < 60; i++) frame[i] = (u8)(i * 3 + 1);
++    int rc = nic.send(&nic, frame, sizeof frame);
++    CHECK(rc == 0 && r->tx_cur == 1, "first TX completed and advanced ring");
++    CHECK(!(r->tx[0].opts1 & OWN) && !memcmp(r->txb, frame, sizeof frame), "OWN cleared; frame copied to DMA buffer");
++    CHECK(reset_count == 1 && nic.hw_resets == 0, "successful TX caused no recovery");
++
++    complete_tx = 0;
++    u32 before = now_ms;
++    rc = nic.send(&nic, frame, sizeof frame);
++    u32 elapsed = now_ms - before;
++    CHECK(rc < 0 && elapsed >= TX_TIMEOUT_MS, "stuck OWN timed out after %u ms", elapsed);
++    CHECK(reset_count == 2 && nic.hw_resets == 1, "stuck TX caused one hardware recovery");
++    CHECK(r->tx_cur == 0 && !(r->tx[0].opts1 & OWN), "TX ring reinitialised after recovery");
++    CHECK(nic.chip == 0x4C000000u && load32(0x40) == 0x03000780u &&
++          load32(0x44) == 0x0000EF0Eu && !(load32(0xF0) & MISC_RXDV_GATED),
++          "8168G XID and register setup restored after recovery");
++    CHECK(eri_count == 8, "ERI setup repeated once after recovery (%d writes)", eri_count);
++
++    complete_tx = 1;
++    rc = nic.send(&nic, frame, sizeof frame);
++    CHECK(rc == 0 && r->tx_cur == 1 && !(r->tx[0].opts1 & OWN), "first retry after recovery completed");
++    CHECK(reset_count == 2 && nic.hw_resets == 1, "successful retry caused no extra reset");
++
++    eri_hang = 1;
++    before = now_ms;
++    rc = eri_write(r, 0xC8, ERI_MASK_1111, 0x00080002u);
++    elapsed = now_ms - before;
++    CHECK(rc < 0 && elapsed >= 100 && elapsed <= 101,
++          "stalled ERI handshake is bounded (%u ms)", elapsed);
++    eri_hang = 0;
++    store32(0x74, 0);
++
++    printf("\n%s (%d failed)\n", fails ? "FAILED" : "ALL PASSED", fails);
++    return fails != 0;
++}
+--- a/tools/nettest/run.py
++++ b/tools/nettest/run.py
+@@ -7,6 +7,9 @@
+ """
+ import os, sys, fcntl, struct, socket, threading, subprocess, http.server, socketserver
+ 
++extra_servers = []
++dhcpd_log = None
++
+ TUNSETIFF = 0x400454ca
+ fd = os.open('/dev/net/tun', os.O_RDWR)
+ fcntl.ioctl(fd, TUNSETIFF, struct.pack('16sH', b'pico0', 0x0002 | 0x1000) + b'\0' * 22)
+@@ -20,12 +23,23 @@
+ fl = struct.unpack('16sH14x', fcntl.ioctl(s, 0x8913, struct.pack('16sH14x', b'lo', 0)))[1]
+ fcntl.ioctl(s, 0x8914, struct.pack('16sH14x', b'lo', fl | 1))
+ 
+-def udp_server(port, handler):
++# Secondary local addresses let the DNS fallback test use the same public
++# resolver addresses as production without sending anything outside the
++# private namespace.
++def dns_alias(alias, ip):
++    fcntl.ioctl(s, 0x8916, struct.pack('16s16s', alias, sa(ip)))
++    fcntl.ioctl(s, 0x891c, struct.pack('16s16s', alias, sa('255.255.255.255')))
++
++if os.environ.get('DNS_FALLBACK'):
++    dns_alias(b'pico0:1', '1.1.1.1')
++    dns_alias(b'pico0:2', '8.8.8.8')
++
++def udp_server(port, handler, bind_ip='0.0.0.0'):
+     u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+     u.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+     u.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+     u.setsockopt(socket.SOL_SOCKET, 25, b'pico0')           # SO_BINDTODEVICE
+-    u.bind(('0.0.0.0', port))
++    u.bind((bind_ip, port))
+     def loop():
+         while True:
+             data, addr = u.recvfrom(2048)
+@@ -57,13 +71,47 @@
+     qend += 5
+     name = b''; i = 12
+     while d[i]: name += d[i + 1:i + 1 + d[i]] + b'.'; i += 1 + d[i]
+-    ok = name.decode().rstrip('.').endswith('pico.test')
+-    hdr = d[:2] + (b'\x81\x80' if ok else b'\x81\x83') + d[4:6] + (b'\x00\x01' if ok else b'\x00\x00') + b'\x00\x00\x00\x00'
+-    ans = b'\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04' + socket.inet_aton('10.0.2.2') if ok else b''
++    host = name.decode().rstrip('.')
++    local = u.getsockname()[0]
++    if os.environ.get('DNS_FALLBACK'):
++        if host == 'silent.test': return
++        if host == 'fallback.test' and local == '10.0.2.2': return
++        if host == 'fallback2.test' and local in ('10.0.2.2', '1.1.1.1'): return
++    ok = host.endswith('pico.test') or host in ('cname.test', 'fallback.test', 'fallback2.test')
++    hdr = d[:2] + (b'\x81\x80' if ok else b'\x81\x83') + d[4:6] + (b'\x00\x02' if host == 'cname.test' else b'\x00\x01' if ok else b'\x00\x00') + b'\x00\x00\x00\x00'
++    owner = b'\xc0\x0c'
++    arec = owner + b'\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04' + socket.inet_aton('10.0.2.2')
++    target = b'\x04pico\x04test\x00'
++    cname = owner + b'\x00\x05\x00\x01\x00\x00\x00\x3c' + len(target).to_bytes(2, 'big') + target
++    # cname.test question ends at 28; its CNAME target starts at byte 40.
++    cname_a = b'\xc0\x28' + arec[2:]
++    ans = (cname + cname_a if host == 'cname.test' else arec) if ok else b''
+     u.sendto(hdr + d[12:qend] + ans, addr)
+ 
+-udp_server(67, dhcp)
+-udp_server(53, dns)
++# AUTONET deliberately leaves UDP/67 closed: PicoOS must fall back to
++# passively learned ARP evidence instead of receiving a DHCP lease.
++if not any(os.environ.get(x) for x in ('AUTONET', 'AUTONET_NONE', 'AUTONET_IPV4_ONLY', 'NOLINK')):
++    if os.environ.get('REAL_DHCP'):
++        import tempfile
++        dd = tempfile.mkdtemp()
++        cfg = os.path.join(dd, 'udhcpd.conf')
++        dhcpd_log = os.path.join(dd, 'udhcpd.log')
++        with open(cfg, 'w') as f:
++            f.write('start 10.0.2.15\nend 10.0.2.15\ninterface pico0\n'
++                    'max_leases 1\noption subnet 255.255.255.0\n'
++                    'option router 10.0.2.2\noption dns 10.0.2.2\n'
++                    'option lease 3600\nlease_file ' + os.path.join(dd, 'leases') + '\n')
++        open(os.path.join(dd, 'leases'), 'a').close()
++        lf = open(dhcpd_log, 'w')
++        extra_servers.append(subprocess.Popen(['busybox', 'udhcpd', '-f', cfg],
++                                              stdout=lf, stderr=subprocess.STDOUT))
++        lf.close()
++    else:
++        udp_server(67, dhcp)
++udp_server(53, dns, '10.0.2.2')
++if os.environ.get('DNS_FALLBACK'):
++    udp_server(53, dns, '1.1.1.1')
++    udp_server(53, dns, '8.8.8.8')
+ 
+ class H(http.server.BaseHTTPRequestHandler):
+     protocol_version = 'HTTP/1.1'
+@@ -90,6 +138,9 @@
+ for port in (80, 8080):
+     srv = T(('10.0.2.2', port), H)
+     threading.Thread(target=srv.serve_forever, daemon=True).start()
++if os.environ.get('DNS_FALLBACK'):
++    srv = T(('1.1.1.1', 80), H)
++    threading.Thread(target=srv.serve_forever, daemon=True).start()
+ 
+ import tempfile, time
+ work = tempfile.mkdtemp()
+@@ -114,8 +165,53 @@
+ servers = [subprocess.Popen(['openssl', 's_server', '-accept', '10.0.2.2:4435', '-cert', 'rsa.pem', '-key', 'rsa.key', '-tls1_3', '-www'],
+                             cwd=work, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)]
+ time.sleep(1.0)
++
++# Emit genuine ARP requests from the Linux router.  There is still no DHCP
++# server, so a successful download proves that passive configuration and the
++# subsequently chosen address really work against Linux.
++if os.environ.get('AUTONET'):
++    mac = fcntl.ioctl(s, 0x8927, struct.pack('16sH14s', b'pico0', 0, b'\0' * 14))[18:24]  # SIOCGIFHWADDR
++    arp_sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0806))
++    arp_sock.bind(('pico0', 0))
++    arp = struct.pack('!HHBBH', 1, 0x0800, 6, 4, 1) + mac + socket.inet_aton('10.0.2.2') \
++        + b'\0' * 6 + socket.inet_aton('10.0.2.44')
++    frame = b'\xff' * 6 + mac + b'\x08\x06' + arp
++    def announce_router():
++        for _ in range(80):
++            try: arp_sock.send(frame)
++            except OSError: return
++            time.sleep(0.20)
++    threading.Thread(target=announce_router, daemon=True).start()
++
++# Reproduce the reported failure mode: a private IPv4 peer is visible, but
++# there is no ARP evidence that it is a router.  It must not become a gateway.
++if os.environ.get('AUTONET_IPV4_ONLY'):
++    mac = fcntl.ioctl(s, 0x8927, struct.pack('16sH14s', b'pico0', 0, b'\0' * 14))[18:24]
++    raw = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0800))
++    raw.bind(('pico0', 0))
++    udp = struct.pack('!HHHH', 50000, 50000, 12, 0) + b'peer'
++    ip = struct.pack('!BBHHHBBH4s4s', 0x45, 0, 20 + len(udp), 1, 0, 64, 17, 0,
++                     socket.inet_aton('10.0.2.62'), socket.inet_aton('255.255.255.255'))
++    def checksum(data):
++        total = sum(struct.unpack('!10H', data))
++        total = (total & 0xffff) + (total >> 16)
++        return (~total) & 0xffff
++    ip = ip[:10] + struct.pack('!H', checksum(ip)) + ip[12:]
++    frame = b'\xff' * 6 + mac + b'\x08\x00' + ip + udp
++    def announce_peer():
++        for _ in range(80):
++            try: raw.send(frame)
++            except OSError: return
++            time.sleep(0.20)
++    threading.Thread(target=announce_peer, daemon=True).start()
++
++if dhcpd_log and any(p.poll() is not None for p in extra_servers):
++    print('udhcpd exited before the test:')
++    print(open(dhcpd_log).read())
++    sys.exit(2)
++
+ env = dict(os.environ, TAPFD=str(fd))
+ here = os.path.dirname(os.path.abspath(__file__))
+ rc = subprocess.call([os.path.join(here, '..', '..', 'build_host', 'nettest')], env=env, pass_fds=(fd,), timeout=240)
+-for sv in servers: sv.kill()
++for sv in servers + extra_servers: sv.kill()
+ sys.exit(rc)
+--- a/tools/nettest/shim/pico.h
++++ b/tools/nettest/shim/pico.h
+@@ -9,9 +9,26 @@
+ typedef struct { u8 bus, dev, fn; u16 vendor, device; } pci_dev_t;
+ u32  timer_ms(void);
+ void task_yield(void);
++int  task_create(const char *name, void (*fn)(void *), void *arg,
++                 void *image, void *argblk, int foreground);
++int  task_done(int pid);
++void task_reap(int pid);
+ void *kmalloc(size_t n);
+ void kfree(void *p);
+ void mem_disown(void *p);
+ char *itoa(int v, char *b, int base);
+ int  fs_write(const char *name, const void *buf, u32 len);
++
++/* Extra hooks used only by the RTL8168 register/ring simulation. */
++u8   inb(u16 port);
++u16  inw(u16 port);
++u32  inl(u16 port);
++void outb(u16 port, u8 value);
++void outw(u16 port, u16 value);
++void outl(u16 port, u32 value);
++int  pci_find_class(u8 class_code, u8 subclass, u8 prog_if, int index, pci_dev_t *out);
++u32  pci_bar(const pci_dev_t *d, int bar);
++int  pci_bar_is_io(const pci_dev_t *d, int bar);
++u16  pci_read16(u8 bus, u8 dev, u8 fn, u8 reg);
++void pci_write16(u8 bus, u8 dev, u8 fn, u8 reg, u16 value);
+ #endif
+--- a/tools/nettest/test-autonet.sh
++++ b/tools/nettest/test-autonet.sh
+@@ -0,0 +1,21 @@
++#!/bin/sh
++# Positive and negative autonet tests against the real Linux TCP/IP stack.
++# Needs root (or passwordless sudo), /dev/net/tun and unshare.
++set -e
++cd "$(dirname "$0")/../.."
++mkdir -p build_host/nshim
++cp tools/nettest/shim/pico.h build_host/nshim/pico.h
++cp include/net.h include/tls.h build_host/nshim/
++gcc -O1 -w -pthread -Ibuild_host/nshim -o build_host/nettest tools/nettest/nettest.c net/net.c net/tls.c
++if [ "$(id -u)" -eq 0 ]; then
++    SUDO=""
++elif sudo -n true 2>/dev/null; then
++    SUDO="sudo -n"
++else
++    echo "Run as root, or provide passwordless sudo." >&2
++    exit 1
++fi
++$SUDO unshare -n env AUTONET=1 python3 tools/nettest/run.py
++$SUDO unshare -n env AUTONET_NONE=1 python3 tools/nettest/run.py
++$SUDO unshare -n env AUTONET_IPV4_ONLY=1 python3 tools/nettest/run.py
++$SUDO unshare -n env NOLINK=1 python3 tools/nettest/run.py
+--- a/tools/nettest/test-rtl8168.sh
++++ b/tools/nettest/test-rtl8168.sh
+@@ -0,0 +1,10 @@
++#!/bin/sh
++# Runs the real RTL8168 driver against simulated MMIO registers/rings.
++# This tests completion waiting and recovery logic, not physical silicon.
++set -e
++cd "$(dirname "$0")/../.."
++mkdir -p build_host/nshim
++cp tools/nettest/shim/pico.h build_host/nshim/pico.h
++cp include/net.h include/tls.h build_host/nshim/
++gcc -O1 -w -Ibuild_host/nshim -o build_host/rtl8168_test tools/nettest/rtl8168_test.c
++./build_host/rtl8168_test
+--- a/tools/nettest/test.sh
++++ b/tools/nettest/test.sh
+@@ -6,5 +6,5 @@
+ mkdir -p build_host/nshim
+ cp tools/nettest/shim/pico.h build_host/nshim/pico.h
+ cp include/net.h include/tls.h build_host/nshim/       # so it finds the shim pico.h, not the kernel's
+-gcc -O1 -w $NETDBG -Ibuild_host/nshim -o build_host/nettest tools/nettest/nettest.c net/net.c net/tls.c
+-unshare -n python3 tools/nettest/run.py
++gcc -O1 -w $NETDBG -pthread -Ibuild_host/nshim -o build_host/nettest tools/nettest/nettest.c net/net.c net/tls.c
++unshare -n env JOBTEST=http DNS_FALLBACK=1 REAL_DHCP=1 python3 tools/nettest/run.py
+--- a/tools/nettest/verify-images.py
++++ b/tools/nettest/verify-images.py
+@@ -0,0 +1,63 @@
++#!/usr/bin/env python3
++"""Verify that the final images contain this clean build; this is not a boot test."""
++from pathlib import Path
++import os
++import sys
++
++ROOT = Path(__file__).resolve().parents[2]
++os.chdir(ROOT)
++sys.path.insert(0, str(ROOT / "tools"))
++import addapp  # noqa: E402
++
++
++def main():
++    kernel = Path("build/kernel.bin").read_bytes()
++    padded = kernel + b"\0" * ((-len(kernel)) % 512)
++    assert b"no DHCP lease and no private gateway learned from ARP/IPv4" in kernel
++    assert b"DHCP did not complete." in kernel
++    assert b"8168g-init" in kernel and b"netjob" in kernel
++    assert b"1.1.1.1" in kernel and b"8.8.8.8" in kernel
++    assert b"Numeric IP works; only name resolution fails." in kernel
++    assert b"Numeric IP also fails; this is not DNS-only." in kernel
++    assert b"\nGW " in kernel and b", DNS " in kernel
++    assert b"PicoOS Pro 2.2" in kernel
++    assert b"PicoOS 2.1" not in kernel and b"PicoOS Pro 2.1" not in kernel
++    print(f"kernel.bin: {len(kernel)} bytes; 2.2 branding, driver, worker, DNS and diagnostics present")
++    menu_build = Path("build/apps/menu.pico").read_bytes()
++    assert b"Connecting in the background..." in menu_build
++    assert b"mouse and desktop remain available" in menu_build
++    assert b"No usable answer from the available DNS servers." in menu_build
++    assert b"PicoOS Pro 2.2" in menu_build and b"PicoOS Pro 2.1" not in menu_build
++    print("menu.pico: 2.2 branding, nonblocking Connect/Test and DNS-error strings present")
++    browser_build = Path("build/apps/browser.pico").read_bytes()
++    assert b"Cached (no network)" in browser_build
++    assert b"POST forms are not supported yet" in browser_build
++    assert b"Search the web" in browser_build and b"New in this version" in browser_build
++    assert b"PicoOS Web 2.2" in browser_build and b"This is not Chrome." in browser_build
++    print("browser.pico: 2.2 start page, limitations, CSS/GET forms, Home and cache present")
++
++    for name in ("PicoOS-Pro-2.2.img", "PicoOS-Pro-2.2-usb-small.img"):
++        img, nsec, konly, has_esp, gpt = addapp.load(name)
++        assert not gpt and konly * 512 == len(padded)
++        assert img[510:512] == b"\x55\xaa"
++        raw = bytes(img[512:512 + nsec * 512])
++        assert raw[:konly * 512] == padded
++        print(f"{name}: boot signature and raw {konly}-sector kernel match clean build")
++        if has_esp:
++            fat = addapp.Fat(img, addapp.ESP_LBA * 512)
++            esp = fat.read_file("/picoos/kernel.bin")
++            assert esp[:konly * 512] == padded
++            efi = fat.read_file("/EFI/BOOT/BOOTX64.EFI")
++            assert efi == Path("build/BOOTX64.EFI").read_bytes()
++            files = dict(addapp.unpack(esp[konly * 512:]))
++            assert files.get("doom.pico") == Path("build/doom.pico").read_bytes()
++            assert "doom1.wad" in files
++            print("  ESP kernel and BOOTX64.EFI match; DOOM archive decoded correctly")
++
++    assert Path("PicoOS-Pro-2.2-usb-small.img").read_bytes() == Path("PicoOS-USB.img").read_bytes()
++    print("PicoOS-USB.img: byte-identical to PicoOS-Pro-2.2-usb-small.img")
++    print("ALL IMAGE STRUCTURE/BYTE CHECKS PASSED (not a boot test)")
++
++
++if __name__ == "__main__":
++    main()
+--- a/net/tls.c
++++ b/net/tls.c
+@@ -392,7 +392,8 @@
+         o[i] += (1 << 16);
+         i64 c = o[i] >> 16;
+         o[(i + 1) * (i < 15)] += c - 1 + 37 * (c - 1) * (i == 15);
+-        o[i] -= c << 16;
++        /* Multiplication is defined for negative c; left-shifting it is UB. */
++        o[i] -= c * 65536;
+     }
+ }
+ static void sel(gf p, gf q, i32 b)

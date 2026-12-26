@@ -1,0 +1,153 @@
+PicoOS Pro 2.2 - fixes ronde 7 (bron, NIET gebouwd/getest op hardware)
+
+1. GELUID (kernel/hda.c, kernel/audio.c)
+   - Oorzaak "nuke bij 10%": de HDA-versterker werd op het MAXIMALE aantal
+     stappen gezet (bits 14:8 = NumSteps) in plaats van de 0 dB-stap (bits 6:0).
+     Veel codecs stonden daardoor op +20..+30 dB. Nu: 0 dB offset.
+   - Volume was lineair; nu een perceptuele curve (percent^2) met 70% plafond,
+     dus 5% -> 10% is geen sprong meer. Geldt ook voor AC'97.
+2. VENSTER BLIJFT ACHTER (apps/menu.c, damage_win)
+   - De schaduw (14 px opzij, 21 px omlaag) werd niet mee herschilderd bij
+     sluiten/verplaatsen. Herteken-gebied is nu groot genoeg.
+3. "NOT SAVED" / .PKI (apps/menu.c, browser.c, browser_download.c, store.c,
+   installer.c, kernel/pki.c)
+   - Zonder beschrijfbare USB (bv. ISO/CD-boot) kon niets worden opgeslagen.
+     Nu: icoonposities blijven in het geheugen (geen foutmelding), .pki's
+     kunnen worden gedownload en geinstalleerd voor deze sessie. De installer
+     zegt eerlijk dat het na afsluiten weg is. Met USB blijft alles zoals voorheen.
+4. ANIMATIE (apps/menu.c)
+   - Vloeiende zoom/fade (170 ms) bij openen en sluiten van vensters.
+
+5. RECHTERMUISKNOP-MENU (apps/menu.c)
+   - Het laatste item ("Colours") werd bij hover niet herschilderd (id < 1207 i.p.v.
+     < 1208, en hoogte 220 i.p.v. 250): blauwe highlight bleef hangen.
+6. HERSTART / UITSCHAKELEN / "Apply and restart" HING (kernel/main.c, acpi.c, block.c)
+   - reboot() wachtte eindeloos op de 8042-toetsenbordcontroller, die veel
+     UEFI-laptops niet hebben. Nu: ACPI-reset, poort 0xCF9, begrensde 8042, triple fault.
+   - De laatste USB-flush wacht maximaal 1,5 s en blokkeert niet meer.
+
+7. LAG / FPS (apps/menu.c, paint_all)
+   - Bij elk frame van een programmavenster (3D, games, Files) werd het hele
+     bureaublad eronder (achtergrond, widgets, iconen, andere vensters) opnieuw
+     getekend. Nu wordt alles onder een volledig dekkend programmavenster overgeslagen.
+8. STARTMENU-ANIMATIE (apps/menu.c)
+   - Het startmenu schuift in 160 ms soepel omhoog.
+
+9. MUISLAG MET FILES / 3D STUDIO (apps/menu.c)
+   - Oorzaak: het bureaublad stuurde de muispositie naar het actieve programma,
+     ook als de muis ver buiten het venster was. Files/3D tekenen opnieuw zodra die
+     positie verandert => elke muisbeweging = volledige hertekening + hercompositie.
+     Buiten het venster krijgt het programma nu een vaste waarde.
+   - paint_window: snelle route voor programmavensters (geen schaduw, titelbalk
+     en achtergrondvulling als alleen de programma-pixels veranderen).
+   - paint_app: geen zwarte voorvulling meer als het oppervlak het gebied dekt.
+10. STARTMENU (apps/menu.c)
+   - Streepje onderaan: hertekengebied loopt nu tot de onderrand van het scherm,
+     plus een laatste schone hertekening na de animatie.
+   - Tijdens het schuiven geen zware schaduw (verschijnt na afloop); 130 ms.
+
+11. ISO ZONDER XORRISO (tools/mkiso_simple.py)
+   - Nieuwe pure-Python ISO-schrijver: BIOS (floppy-emulatie) + UEFI (efi.img) via El Torito.
+     Bedoeld voor VM's/CD. Voor USB-sticks de .img-bestanden gebruiken (geen isohybrid).
+
+12. TEKSTBESTANDEN OP HET BUREAUBLAD (apps/menu.c)
+   - Rechtermuisknop > "New text file" maakt "New Text File.txt" (of "(2)", "(3)"...) en
+     toont meteen een Note-icoon op het bureaublad.
+   - Dubbelklik opent het bestand in de Note-editor (typen, Ctrl+S = opslaan).
+   - Alle .txt-bestanden in de hoofdmap verschijnen als icoon; aanmaken/verwijderen
+     via Files wordt binnen ~1 s herkend. "Refresh desktop" herlaadt de iconen.
+   - 6 icoon-plekken zijn gereserveerd voor tekstbestanden. Posities blijven bewaard.
+
+13. BIOS-OPSTARTEN VANAF USB (tools/mkiso_simple.py, tools/mkimage.py)
+   - De ISO had geen opstartsector (geen isohybrid): als je die op een USB-stick zette,
+     zag de BIOS geen opstartbare schijf. Nu schrijft mkiso_simple.py een isohybrid-MBR
+     (BIOS-code + MBR-partitie type 0xEF voor UEFI), net als xorrisofs -isohybrid-mbr.
+   - BIOS.img: de partitietabel begon op sector 0 (overlapt de MBR zelf, ongeldig);
+     nu sector 1.
+14. MEER ANIMATIES (apps/menu.c)
+   - Minimaliseren: kader vliegt naar de dock-knop; herstellen: vliegt terug.
+   - Maximaliseren / terugzetten: kader schuift van oud naar nieuw formaat.
+   - Rechtermuisknop-menu schuift zacht in (110 ms), schaduw komt erbij na afloop.
+
+15. MUISLAG BINNEN FILES (kernel/wm.c, apps/files.c)
+   - Oorzaak: Files tekent bij elke muisbeweging het hele venster opnieuw; de kernel
+     markeerde dan het hele venster als gewijzigd, waarna het bureaublad het hele
+     venster opnieuw samenstelde en naar het scherm schreef (traag op laptops).
+   - Nu vergelijkt wm_blit/wm_blit32 het nieuwe beeld met het vorige en meldt alleen
+     het werkelijk veranderde vak. Een hover-highlight kost nu een klein rechthoekje.
+   - Files tekent pure muisbewegingen max. elke 40 ms.
+16. ANIMATIES OPNIEUW (apps/menu.c)
+   - Geen leeg kader meer: een momentopname van het echte venster/menu wordt geschaald,
+     verplaatst en vervaagd (ease-out, 130-230 ms) met afgeronde hoeken:
+     openen (groeit+fade-in), sluiten, minimaliseren (vliegt naar dock-knop),
+     herstellen (vliegt terug), maximaliseren/terugzetten (crossfade), startmenu en
+     rechtermuisknop-menu (schuiven in met fade).
+
+17. 3D-RENDERER SNELLER (apps/gl3d.c, kernel/wm.c)
+   - Driehoeken worden per rij met een uitgerekend begin/eind getekend i.p.v. elke pixel
+     van het omhullende vak te testen: exact dezelfde pixels (tools/gl3d_fill_test.c
+     vergelijkt 200.000 willekeurige driehoeken met het origineel: 0 verschillen),
+     op grote driehoeken ca. 2x sneller.
+   - Beeld- en dieptebuffer worden met 32-bit schrijfacties gewist, het verdubbelen
+     naar volledig formaat gebruikt 16-bit schrijfacties (4 byte-stores -> 2).
+   - Gepauzeerd en niets aangeraakt: geen hertekening meer (0% CPU).
+   - Kernel: vensters die bijna elke pixel per frame veranderen (3D, games) slaan de
+     vergelijking over (adaptief), zodat ze er geen extra tijd aan kwijt zijn.
+18. ANIMATIE MINIMALISEREN/HERSTELLEN (apps/menu.c)
+   - Herstellen maakte per animatieframe opnieuw een momentopname van het (zware)
+     venster; nu eenmalig. Bij openen maximaal elke 70 ms.
+
+19. 3D STUDIO 50 -> ~100 FPS: ONDERRAND-STROOK (apps/menu.c, paint_scene_impl)
+   - Een programma tekent zijn hele oppervlak, dus het vuile gebied raakte altijd de
+     onderste 14 rijen (afgeronde hoeken). Daardoor werd de snelle route (alleen de
+     programma-pixels kopieren) nooit gebruikt: bij elk frame werden achtergrond,
+     widgets, iconen en de 16-lagen schaduw van het hele venster opnieuw getekend.
+     Nu wordt het gebied gesplitst: lichaam snel, dun hoekstrookje langzaam.
+20. MUISLAG BIJ NIEUW VENSTER (apps/menu.c)
+   - Elke animatieframe tekende het hele bureaublad onder het venster opnieuw. Nu wordt
+     het bureaublad een keer opgeslagen en elk frame is alleen kopieren + het venster
+     schalen/vervagen.
+21. -O2 VOOR DE ZWAARSTE ROUTINES (menu.c Aurora-tekenbibliotheek/paint_app/draw_snap,
+   gl3d.c, kernel/wm.c blit): de rest van het systeem blijft -Os.
+
+22. SNAKE-GELUID VIA DE ECHTE GELUIDSDRIVER (apps/snake.c)
+   - Een laptop heeft geen pc-speaker, dus api->beep() was stil. Snake houdt nu tijdens het
+     spel een 48 kHz stereo PCM-stream open (HDA / AC'97 / ES1370), voert er steeds 5 ms
+     stilte in en mengt een korte piep (700 Hz, 70 ms, zachte randen) bij het eten.
+     Het volume van het bureaublad geldt dus ook; geen PCM-apparaat: terugval op pc-speaker.
+23. MUIS SOEPELER (kernel/mouse.c)
+   - De snelheidscurve rondde af op hele pixels in trapjes (sprongen bij 3, 7, 8... counts per
+     pakket). Nu een doorlopende curve (1:1 tot 2 counts, oplopend naar 2,0x bij 20) met
+     onthouden pixeldelen, dus niets gaat verloren en langzaam bewegen blijft exact 1:1.
+24. HDA-VERSTERKER (kernel/hda.c)
+   - Een versterker met offset 0 viel terug op het maximale aantal stappen (maximale boost);
+     offset 0 betekent dat stap 0 al 0 dB is. Verwijderd.
+
+25. GEBRUIKERS EN INLOGGEN (apps/menu_users.h, apps/menu.c)
+   - Inlogscherm bij het opstarten: kies een account (tegel), typ het wachtwoord, Enter.
+     Eerste keer: "Welcome" - maak je account (naam + wachtwoord), of "Continue without an account".
+     Precies 1 account zonder wachtwoord: je gaat direct naar het bureaublad.
+   - Maximaal 8 accounts, administrator of standaard. Wachtwoorden staan nooit leesbaar:
+     gezouten, 1500x herhaalde SHA-256 in users.db. Na 3 foute pogingen een wachttijd (tot 30 s).
+   - Startmenu: de gebruikersknop linksonder opent het Accounts-venster (accounts toevoegen,
+     verwijderen, wachtwoord wijzigen, Lock, Sign out, About). Aan/uit-menu: Lock, Sign out,
+     Shut down, Restart, Terminal.
+   - Elk account heeft eigen iconen-indeling (desktop.icn / deskN.icn) en eigen bureaublad-
+     tekstbestanden (uN-naam.txt). Account 1 houdt de bestaande bestanden.
+   - Lock houdt je vensters open; Sign out sluit ze. Een andere persoon die inlogt na een Lock
+     krijgt nooit de vensters van de vorige gebruiker te zien.
+   - Wachtwoord vergeten: op het inlogscherm 2x F10 verwijdert alle accounts.
+   - LET OP: dit is een inlogscherm met aparte bureaubladen, geen versleuteling. PicoOS heeft
+     geen rechten in het bestandssysteem; wie de machine fysiek heeft kan alles lezen.
+     Zonder USB-stick bestaan accounts alleen tot afsluiten.
+
+26. OPSTARTPROBLEMEN (ronde 8)
+   - Twee varianten: "stabiel-zonder-login" (make NOLOGIN=1: gewoon naar het bureaublad,
+     alles van ronde 1-7 behalve het verplichte inlogscherm) en "met-accounts-login".
+     Start eerst de stabiele variant: werkt die wel, dan zit het probleem in het inlogscherm.
+   - ISO als USB-stick (UEFI): de MBR had twee overlappende partities (hele ISO + ESP).
+     UEFI-firmware (edk2) gooit zo'n tabel weg en vindt de ESP dan niet. Nu 1 geldige,
+     actieve ESP-partitie (type 0xEF). BIOS-opstarten gebruikt de MBR-code en kijkt niet
+     naar de partitietabel.
+   - Hier is geen emulator (QEMU) beschikbaar, dus er is NIET echt opgestart. Gecontroleerd:
+     kernelgrootte binnen de limiet, opstartsector/El Torito/MBR-structuur van alle images.

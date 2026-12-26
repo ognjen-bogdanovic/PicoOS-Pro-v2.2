@@ -1,0 +1,107 @@
+PICOOS PRO v2.2: TESTS OF THIS BUILD
+====================================
+All tests in QEMU 8 (TCG) on Linux, not on physical hardware.
+
+- Update 3 (this build):
+  - UEFI loader: with the firmware in 1280x800 the loader kept 1280x800
+    (serial log "gop: keep firmware mode: 1280x800"); About PicoOS showed
+    "1280 x 800 pixels". Earlier tests of the same loader: DISPLAY.TXT with
+    "1024x768" selected 1024x768; "auto" (the shipped default) is ignored as
+    intended. QEMU's OVMF has no EDID protocol, so the EDID path (native
+    resolution of a real monitor) could not be tested in QEMU.
+  - BIOS, floppy + USB image as xHCI stick (640x480): Minesweeper installed
+    from the live Store (verified USB installation); its icon (two-line
+    label) dragged down and then upwards across the desktop: no letters left
+    behind (screenshots/store-icon-drag-up-640x480.png).
+  - Browser New Tab page: new design, no multicoloured logo; tiles, search
+    box and clock work (screenshots/browser-new-tab-page-1280x800.png).
+  - YouTube (UEFI, 1280x800, e1000, Intel HDA): YouTube tile > Trending
+    grid with thumbnails (7 videos); searching "lofi music" gave 19 results
+    with thumbnails, durations, channels, views and age; clicking a video
+    opened the watch page, the video played (time counter running, "Playing")
+    with 12+ "Up next" videos; full screen and Esc back worked; middle-click
+    on an Up next video opened a new tab. HDA output was detected ("[ok]
+    audio HDA line-out"); the sound itself could not be listened to in the
+    headless test machine.
+  - Once, YouTube answered the Trending request with a layout without
+    videos; the browser now automatically asks once more in that case.
+  - build_release.sh run twice: identical USB image, small image and
+    kernel.bin (the ISO differs only in xorriso's random ID and time stamps).
+
+- UEFI (OVMF), USB image as disk, 1280x800: Yosemite wallpaper, grey taskbar,
+  no clock widget by default. Right-click > Edit desktop opened the widget
+  window; all five widgets added; sizes changed with -/+; a grown widget moved
+  its neighbours out of the way.
+- UEFI, USB image as an xHCI USB stick: boots; persistence was not detected
+  (known limitation, see LIMITATIONS below), widgets showed "Not saved".
+- BIOS, small image from floppy + USB image as xHCI USB stick (640x480):
+  "Verified USB saves". Desktop Settings > "Edit desktop..." works. Widgets
+  added, resized (Medium > Large, and Medium > Small by dragging the corner),
+  moved by dragging while the window was minimised; "Saved in widgets.cfg".
+  After a reboot (system_reset) the widgets came back at the same positions
+  and sizes, without edit outlines.
+- ISO: BIOS from CD-ROM (640x480), UEFI from CD-ROM (1280x800) and BIOS with
+  the ISO as a raw hard disk (after the mkisombr fix; before the fix it ended
+  at the "pico>" prompt with 0 programs). All reached the desktop.
+- Update 2 (UEFI, USB image as disk, 1280x800, e1000 network):
+  - Task Manager with the network connected and the browser open: CPU 2%
+    (98% idle), network task shown as "Polling"; the old version showed 100%
+    in the same situation. Browser stack peak 21 of 32 KB.
+  - Resizing the browser window from all edges and corners: the matching
+    resize cursor appeared on hover; no black area while dragging.
+  - Browser: Wikipedia main page and articles (en and fr) with images; the
+    language list and menus that Wikipedia hides with CSS stay hidden;
+    accented text (Montreal with accent, matieres, Aragones...) displayed
+    correctly. New Tab page via Ctrl+T, search from the omnibox, two tabs,
+    switching tabs (the scroll position was kept).
+  - DuckDuckGo returned HTTP 202 (bot check) for the test machine's
+    data-centre address, also for ordinary desktop browsers, so search
+    results could not be tested; the explanation page and its "Search
+    Wikipedia" link worked and opened the Yosemite Valley article.
+  - About PicoOS showed 1280 x 800 pixels, the QEMU CPU name, 419 MB memory
+    and the IP address.
+  - ISO from CD-ROM (BIOS) and the small image from floppy (BIOS) both
+    reached "[ok] store 18 programs".
+- build_release.sh reproduced PicoOS-Pro-2.2.img, the Quake USB image and
+  kernel.bin byte for byte (run twice, identical results).
+- Not tested: physical PCs, real USB sticks, real CD drives, resolutions other
+  than 640x480 and 1280x800.
+
+The section below is the original v2.2 verification summary.
+
+PICOOS PRO v2.2 — VERIFICATION SUMMARY
+=====================================
+
+CURRENT RELEASE
+- BIOS-QEMU: booted the new Quake image directly from disposable xHCI USB.
+  Loaded the signed live Store catalog. Navigated to Games and the Flight and
+  Builder detail pages. Their new illustrated icons appeared separately from
+  genuine game screenshots fetched from Drive.
+- A separate live Store test downloaded and installed Pico Flight. The wizard
+  reported a verified USB installation and the game subsequently appeared.
+  The automation timed out waiting for an OCR word not shown in the game; the
+  final screen was captured and inspected manually, not reported as an auto-pass.
+- Restored original built-in desktop icons and the previous product-icon art
+  outside Store. Dragged This PC with the mouse; recorded its position in the
+  USB desktop.icn file and confirmed it was displayed there after a reboot.
+- Host test: ten game illustrations are distinct, use the shared palette, and
+  draw within the 60- and 72-pixel icon bounds. Existing icon name mapping passed.
+- Verified 60/60 current package and screenshot files against local SHA-256.
+- Prior release: English Recipes was downloaded, installed with a desktop icon,
+  dragged and launched after reboot; desktop-icon dragging with an unrelated
+  window open also passed in BIOS-QEMU. The test is not repeated for this build.
+- Earlier release: all 20 preceding packages were downloaded and installed in
+  one BIOS-QEMU boot; files and icon choices were checked after reboot. That
+  test used the older Translate and Recipes versions; newer versions were tested
+  individually afterward. It was not repeated in this exact build.
+
+LIMITATIONS
+- No test on the user's physical PC, USB stick, or current UEFI setup. Earlier
+  QEMU-UEFI did not find an xHCI controller with a BAR above 4 GiB.
+- USB stability, icon art performance on actual hardware, and migration of all
+  personal data are not guaranteed. The migration tool was tested on one Note
+  save in BIOS-QEMU. Do not overwrite the only copy of an existing USB stick.
+- This release does not claim full gameplay, all translations, all window sizes,
+  subjective game quality or long-running hardware stability have been proven.
+- The game icons are generated illustrations; the Store screenshots are captures
+  from the actual games and were not replaced by the illustrations.

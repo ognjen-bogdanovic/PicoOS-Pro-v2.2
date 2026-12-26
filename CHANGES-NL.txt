@@ -1,0 +1,37 @@
+PicoOS Pro 2.2 "clean" - wijzigingen t.o.v. de laptop-fix
+=========================================================
+1. kernel/lib.c   dbg_mark() en dbg_blink() doen niets meer: de ~11 gekleurde
+                  opstartvierkantjes linksboven en het knipperende (rood/groen)
+                  vierkantje rechtsboven worden niet meer getekend.
+2. kernel/kbd.c   Windows-toets: een ingehouden toets stuurt na ~0,5 s steeds
+                  opnieuw zijn make-code (typematic repeat). Het Start-menu is
+                  een aan/uit-schakelaar, dus de herhaling sloot het menu weer.
+                  Nu telt alleen de eerste druk; herhalingen worden genegeerd.
+3. kernel/bootanim.c, kernel/main.c   Nieuwe opstartanimatie: "PicoOS" met EEN balk
+                  waar drie blauwe blokjes doorheen schuiven (zoals Windows XP).
+                  Geen minimale duur, geen fade, geen spinner of tekst: het
+                  bureaublad start zodra de drivers klaar zijn. De tekst-boot met
+                  de wachttijd van 10 s is niet meer de standaard (alleen nog de
+                  terugval als de animatie niet kan starten, zonder wachttijd).
+Verder niets aangepast: apps (menu, browser, ...) en de UEFI-loader zijn
+byte voor byte dezelfde als in de laptop-fix.
+Opnieuw bouwen: zie tools/build_release.sh en README.md (gcc -m32, make, python3).
+Kernel-core: make PRO=1 build/kernel-core.bin  (geeft exact dezelfde bytes als
+de vorige release wanneer je de twee wijzigingen hierboven terugdraait).
+
+Touchpad-drivers (zie README-TOUCHPAD.txt)
+  - ACPI/AML-scanner; I2C-controllers ook via ACPI-MMIO (AMD); adressen uit ACPI
+  - multitouch-HID, gebarenengine (tik, slepen, rechterklik, scrollen, palm)
+  - Precision Touchpad-modus schakelen, automatisch terugvallen
+  - shell-commando "touchpad"; tests in tests/touchpad_host
+
+
+Laptop-fixes naar round 6 overgezet
+  - touchpad (I2C-HID boven 4 GB / lege BAR), USB boven 4 GB, ACPI-lezer, pointerbronnen, nieuwe
+    shellcommando's (`pci`, `touchpad acpi`, `usb`) en kleinere pointer: zie LAPTOP-FIXES.md.
+  - wc.c gebruikt nu de PAE-tabellen van hmmio.c (anders kan USB boven 4 GB niet).
+
+
+Aurora: een nieuw uiterlijk voor het bureaublad
+  - apps/aurora.h: zachte randen, matglas, schaduwen en een nieuwe iconenset.
+  - Zwevende dock + status-pil, glazen startpaneel met icoonraster, nieuwe venstertitels, glazen pop-ups.
