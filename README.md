@@ -4,7 +4,7 @@ PicoOS Pro v2.2 - My custom 32bit x86 OS written from scratch (Boots from USB an
 
 Hi everyone! I'm building PicoOS completely from scratch (no Linux kernel, no external base) as a passion project to learn low-level development. PicoOS Pro v2.2 expands the system into a modern graphical desktop shell — with a web browser, an app Store, laptop touchpad support and real Wi-Fi — while keeping an extremely small footprint. The whole hybrid ISO is only about 12MB!
 
-![Desktop](screenshots/desktop-new-icons.png)
+![PicoOS Pro v2.2 desktop](screenshots/picoos-v22-desktop.png)
 
 Here is a quick overview of what is currently implemented:
 
@@ -25,8 +25,8 @@ Here is a quick overview of what is currently implemented:
 
 | | |
 |---|---|
-| ![Network window, connected over Wi-Fi](screenshots/network-window-connected.png) | ![Browser](screenshots/browser-page.png) |
-| ![Two windows](screenshots/windows-two-apps.png) | ![DOOM](screenshots/f_iso_doom.png) |
+| ![Browser on PicoOS Pro v2.2](screenshots/picoos-v22-browser.png) | ![Network window, connected via Ethernet DHCP](screenshots/picoos-v22-network-connected.png) |
+| ![Programs grid on PicoOS Pro v2.2](screenshots/picoos-v22-programs.png) | ![Terminal shell on PicoOS Pro v2.2](screenshots/picoos-v22-terminal.png) |
 
 More in [`screenshots/`](screenshots/).
 
